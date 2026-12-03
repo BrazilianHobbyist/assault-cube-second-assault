@@ -1,10 +1,119 @@
 // rendercubes.cpp: sits in between worldrender.cpp and rendergl.cpp and fills the vertex array for different cube surfaces.
 
 #include "cube.h"
+#include <stddef.h>
+
+extern bool hasVBO;
+extern PFNGLGENBUFFERSPROC    glGenBuffers_;
+extern PFNGLDELETEBUFFERSPROC glDeleteBuffers_;
+extern PFNGLBINDBUFFERPROC    glBindBuffer_;
+extern PFNGLBUFFERDATAPROC    glBufferData_;
+extern PFNGLBUFFERSUBDATAPROC glBufferSubData_;
+
+VARP(usevbo, 0, 1, 1);
+VARP(usepersistentvbo, 0, 1, 1);
+
+static GLuint strips_vbo = 0;
+static size_t strips_vbo_cap = 0;
+static bool strips_vbo_bound = false;
+
+static constexpr int kRingSlots = 3;
+static GLuint ring_vbo = 0;
+static size_t ring_slot_cap = 0;
+static uchar *ring_mapped = nullptr;
+static GLsync ring_fences[kRingSlots] = {};
+static int ring_slot = 0;
+static bool ring_bound = false;
+static bool ring_failed = false;
 
 vector<vertex> verts;
 
 void finishstrips();
+
+static bool can_use_persistent_ring()
+{
+    return hasVBO && usevbo && usepersistentvbo && !ring_failed &&
+           (GLVersion.major > 4 || (GLVersion.major == 4 && GLVersion.minor >= 4)) &&
+           glBufferStorage && glMapBufferRange && glUnmapBuffer &&
+           glFenceSync && glClientWaitSync && glDeleteSync;
+}
+
+static void destroy_ring_vbo()
+{
+    for(int i = 0; i < kRingSlots; i++)
+    {
+        if(ring_fences[i])
+        {
+            if(glClientWaitSync) glClientWaitSync(ring_fences[i], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+            if(glDeleteSync) glDeleteSync(ring_fences[i]);
+            ring_fences[i] = nullptr;
+        }
+    }
+    if(ring_vbo)
+    {
+        if(ring_mapped && glBindBuffer_ && glUnmapBuffer)
+        {
+            glBindBuffer_(GL_ARRAY_BUFFER, ring_vbo);
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+            glBindBuffer_(GL_ARRAY_BUFFER, 0);
+        }
+        if(glDeleteBuffers_) glDeleteBuffers_(1, &ring_vbo);
+    }
+    ring_vbo = 0;
+    ring_slot_cap = 0;
+    ring_mapped = nullptr;
+    ring_slot = 0;
+    ring_bound = false;
+}
+
+static bool ensure_ring_vbo(size_t used_bytes)
+{
+    if(ring_vbo && used_bytes <= ring_slot_cap && ring_mapped) return true;
+
+    size_t new_cap = max(used_bytes, ring_slot_cap ? ring_slot_cap * 2 : size_t(512 * 1024));
+    new_cap = (new_cap + 4095) & ~size_t(4095);
+
+    destroy_ring_vbo();
+
+    glGenBuffers_(1, &ring_vbo);
+    if(!ring_vbo) { ring_failed = true; return false; }
+
+    glBindBuffer_(GL_ARRAY_BUFFER, ring_vbo);
+    const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    glBufferStorage(GL_ARRAY_BUFFER, GLsizeiptr(new_cap * kRingSlots), nullptr, flags);
+    void *ptr = glMapBufferRange(GL_ARRAY_BUFFER, 0, GLsizeiptr(new_cap * kRingSlots), flags);
+    glBindBuffer_(GL_ARRAY_BUFFER, 0);
+
+    if(!ptr)
+    {
+        destroy_ring_vbo();
+        ring_failed = true;
+        return false;
+    }
+
+    ring_mapped = static_cast<uchar *>(ptr);
+    ring_slot_cap = new_cap;
+    ring_slot = 0;
+    return true;
+}
+
+bool strips_using_persistent_vbo()
+{
+    return can_use_persistent_ring() && ring_vbo != 0 && ring_mapped != nullptr;
+}
+
+void cleanupstrips()
+{
+    destroy_ring_vbo();
+    ring_failed = false;
+    if(strips_vbo && glDeleteBuffers_)
+    {
+        glDeleteBuffers_(1, &strips_vbo);
+    }
+    strips_vbo = 0;
+    strips_vbo_cap = 0;
+    strips_vbo_bound = false;
+}
 
 void setupstrips()
 {
@@ -14,10 +123,60 @@ void setupstrips()
     glEnableClientState(GL_COLOR_ARRAY);
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 
-    vertex *buf = verts.getbuf();
-    glVertexPointer(3, GL_FLOAT, sizeof(vertex), &buf->x);
-    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(vertex), &buf->r);
-    glTexCoordPointer(2, GL_FLOAT, sizeof(vertex), &buf->u);
+    if(hasVBO && usevbo && verts.length() > 0)
+    {
+        const size_t used_bytes = size_t(verts.length()) * sizeof(vertex);
+
+        if(can_use_persistent_ring() && ensure_ring_vbo(used_bytes))
+        {
+            if(strips_vbo_bound && glBindBuffer_) strips_vbo_bound = false;
+            if(ring_fences[ring_slot])
+            {
+                glClientWaitSync(ring_fences[ring_slot], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+                glDeleteSync(ring_fences[ring_slot]);
+                ring_fences[ring_slot] = nullptr;
+            }
+            const size_t base_off = size_t(ring_slot) * ring_slot_cap;
+            memcpy(ring_mapped + base_off, verts.getbuf(), used_bytes);
+
+            glBindBuffer_(GL_ARRAY_BUFFER, ring_vbo);
+            ring_bound = true;
+
+            glVertexPointer(3, GL_FLOAT, sizeof(vertex), (const void *)(base_off + offsetof(vertex, x)));
+            glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(vertex), (const void *)(base_off + offsetof(vertex, r)));
+            glTexCoordPointer(2, GL_FLOAT, sizeof(vertex), (const void *)(base_off + offsetof(vertex, u)));
+            return;
+        }
+
+        if(!strips_vbo) glGenBuffers_(1, &strips_vbo);
+        glBindBuffer_(GL_ARRAY_BUFFER, strips_vbo);
+        strips_vbo_bound = true;
+
+        if(used_bytes > strips_vbo_cap)
+        {
+            strips_vbo_cap = max(used_bytes, strips_vbo_cap ? strips_vbo_cap * 2 : size_t(64 * 1024));
+        }
+        // Orphan the buffer so the driver does not stall waiting on previous draw calls.
+        glBufferData_(GL_ARRAY_BUFFER, strips_vbo_cap, NULL, GL_STREAM_DRAW);
+        glBufferSubData_(GL_ARRAY_BUFFER, 0, used_bytes, verts.getbuf());
+
+        glVertexPointer(3, GL_FLOAT, sizeof(vertex), (const void *)offsetof(vertex, x));
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(vertex), (const void *)offsetof(vertex, r));
+        glTexCoordPointer(2, GL_FLOAT, sizeof(vertex), (const void *)offsetof(vertex, u));
+    }
+    else
+    {
+        if((strips_vbo_bound || ring_bound) && glBindBuffer_)
+        {
+            glBindBuffer_(GL_ARRAY_BUFFER, 0);
+            strips_vbo_bound = false;
+            ring_bound = false;
+        }
+        vertex *buf = verts.getbuf();
+        glVertexPointer(3, GL_FLOAT, sizeof(vertex), &buf->x);
+        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(vertex), &buf->r);
+        glTexCoordPointer(2, GL_FLOAT, sizeof(vertex), &buf->u);
+    }
 }
 
 struct strips { vector<GLint> first; vector<GLsizei> count; };
@@ -67,6 +226,19 @@ void renderstrips()
         RENDERSTRIPS(sb.quads, GL_QUADS);
     }
     renderedtexs = 0;
+
+    if(ring_bound)
+    {
+        if(glFenceSync) ring_fences[ring_slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        ring_slot = (ring_slot + 1) % kRingSlots;
+        if(glBindBuffer_) glBindBuffer_(GL_ARRAY_BUFFER, 0);
+        ring_bound = false;
+    }
+    else if(strips_vbo_bound && glBindBuffer_)
+    {
+        glBindBuffer_(GL_ARRAY_BUFFER, 0);
+        strips_vbo_bound = false;
+    }
 
     glDisableClientState(GL_VERTEX_ARRAY);
     glDisableClientState(GL_COLOR_ARRAY);

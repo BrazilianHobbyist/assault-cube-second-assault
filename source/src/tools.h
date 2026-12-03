@@ -13,10 +13,12 @@ typedef unsigned short ushort;
 typedef unsigned int uint;
 
 #ifdef _DEBUG
-#ifdef __GNUC__
+#ifdef _MSC_VER
+#define ASSERT(c) if(!(c)) { fflush(NULL); __debugbreak(); }
+#elif defined(__GNUC__)
 #define ASSERT(c) if(!(c)) { fflush(NULL); asm("int $3"); }
 #else
-#define ASSERT(c) if(!(c)) { fflush(NULL); { __asm int 3 } }
+#define ASSERT(c) if(!(c)) { fflush(NULL); }
 #endif
 
 #include <iostream>
@@ -222,12 +224,12 @@ struct packetbuf : ucharbuf
     ENetPacket *packet;
     int growth;
 
-    packetbuf(ENetPacket *packet) : ucharbuf(packet->data, packet->dataLength), packet(packet), growth(0) {}
+    packetbuf(ENetPacket *packet) : ucharbuf(packet->data, (int)packet->dataLength), packet(packet), growth(0) {}
     packetbuf(int growth, int pflags = 0) : growth(growth)
     {
         packet = enet_packet_create(NULL, growth, pflags);
         buf = (uchar *)packet->data;
-        maxlen = packet->dataLength;
+        maxlen = (int)packet->dataLength;
     }
     ~packetbuf() { cleanup(); }
 
@@ -237,7 +239,7 @@ struct packetbuf : ucharbuf
     {
         enet_packet_resize(packet, n);
         buf = (uchar *)packet->data;
-        maxlen = packet->dataLength;
+        maxlen = (int)packet->dataLength;
     }
 
     void checkspace(int n)

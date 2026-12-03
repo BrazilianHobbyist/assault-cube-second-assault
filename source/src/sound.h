@@ -357,6 +357,9 @@ public:
 
     bool stale;
     int playmillis;
+    float occlusion;
+    int last_occl_ms;
+    float last_vol_mult;
 
     location(int sound, const worldobjreference &r, int priority = SP_NORMAL);
     ~location();
@@ -408,6 +411,9 @@ public:
 
     // init & setup
     void initsound();
+    void applyhrtf();
+    bool hrtfactive() const;
+    const char *hrtfspecifier() const;
     bool preloadmapsound(entity &e, bool trydl = false);
     bool preloadmapsounds(bool trydl = false);
     void applymapsoundchanges();
@@ -465,6 +471,21 @@ extern ov_callbacks oggcallbacks;
 extern int soundvol;
 extern int audiodebug;
 extern int voicecomsounds;
+
+void audiomgr_play_modern_hit(bool headshot, bool kill);
+void audiomgr_play_modern_slide();
+void audiomgr_play_modern_armor_break();
+void audiomgr_play_modern_dryfire();
+void audiomgr_play_modern_reload_click();
+bool audiomgr_efx_active();
+void audiomgr_update_efx_mix();
+void audiomgr_apply_efx_source(ALuint src_id, int sound_flags, bool is_ui_or_hit, float dist, float occlusion = 0.0f);
+void audiomgr_clear_efx_source(ALuint src_id);
+int  audiomgr_sound_flags(const soundconfig *cfg);
+bool audiomgr_is_ui_or_hit(const soundconfig *cfg, bool nodistance);
+float audiomgr_room_indoor();
+int   audiomgr_occluded_count();
+float audiomgr_ducking_gain();
 extern audiomanager audiomgr;
 extern void registerdefaultsounds();
 #endif //#ifndef STANDALONE

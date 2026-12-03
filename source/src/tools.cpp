@@ -358,9 +358,35 @@ void stackdumper(unsigned int type, EXCEPTION_POINTERS *ep)
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     CONTEXT *context = ep->ContextRecord;
     string out, t;
-    formatstring(out)("Win32 Exception: 0x%x [0x%x]\n\n", er->ExceptionCode, er->ExceptionCode==EXCEPTION_ACCESS_VIOLATION ? er->ExceptionInformation[1] : -1);
-    STACKFRAME sf = {{context->Eip, 0, AddrModeFlat}, {}, {context->Ebp, 0, AddrModeFlat}, {context->Esp, 0, AddrModeFlat}, 0};
+    formatstring(out)("Win32 Exception: 0x%x [0x%p]\n\n", er->ExceptionCode, er->ExceptionCode==EXCEPTION_ACCESS_VIOLATION ? (void *)er->ExceptionInformation[1] : (void *)-1);
     SymInitialize(GetCurrentProcess(), NULL, TRUE);
+#if defined(_M_X64) || defined(_WIN64)
+    STACKFRAME64 sf = {};
+    sf.AddrPC.Offset = context->Rip;
+    sf.AddrPC.Mode = AddrModeFlat;
+    sf.AddrFrame.Offset = context->Rbp;
+    sf.AddrFrame.Mode = AddrModeFlat;
+    sf.AddrStack.Offset = context->Rsp;
+    sf.AddrStack.Mode = AddrModeFlat;
+
+    while(::StackWalk64(IMAGE_FILE_MACHINE_AMD64, GetCurrentProcess(), GetCurrentThread(), &sf, context, NULL, ::SymFunctionTableAccess64, ::SymGetModuleBase64, NULL))
+    {
+        alignas(SYMBOL_INFO) char symbuf[sizeof(SYMBOL_INFO) + MAXSTRLEN] = {};
+        PSYMBOL_INFO si = reinterpret_cast<PSYMBOL_INFO>(symbuf);
+        si->SizeOfStruct = sizeof(SYMBOL_INFO);
+        si->MaxNameLen = MAXSTRLEN;
+        IMAGEHLP_LINE64 li = { sizeof(IMAGEHLP_LINE64) };
+        DWORD64 disp64 = 0;
+        DWORD disp32 = 0;
+        if(SymFromAddr(GetCurrentProcess(), sf.AddrPC.Offset, &disp64, si) && SymGetLineFromAddr64(GetCurrentProcess(), sf.AddrPC.Offset, &disp32, &li))
+        {
+            char *del = strrchr(li.FileName, '\\');
+            formatstring(t)("%s - %s [%lu]\n", si->Name, del ? del + 1 : li.FileName, (unsigned long)li.LineNumber);
+            concatstring(out, t);
+        }
+    }
+#else
+    STACKFRAME sf = {{context->Eip, 0, AddrModeFlat}, {}, {context->Ebp, 0, AddrModeFlat}, {context->Esp, 0, AddrModeFlat}, 0};
 
     while(::StackWalk(IMAGE_FILE_MACHINE_I386, GetCurrentProcess(), GetCurrentThread(), &sf, context, NULL, ::SymFunctionTableAccess, ::SymGetModuleBase, NULL))
     {
@@ -374,6 +400,7 @@ void stackdumper(unsigned int type, EXCEPTION_POINTERS *ep)
             concatstring(out, t);
         }
     }
+#endif
 #if !defined(STANDALONE)
     if(clientlogfile) clientlogfile->printf("%s\n", out);
 #endif

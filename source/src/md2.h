@@ -271,6 +271,7 @@ struct md2 : vertmodel
         radius = calcradius(zradius);
         if(shadowdist) calcneighbors();
         calcbbs();
+        calcnorms();
         return loaded = true;
     }
 };

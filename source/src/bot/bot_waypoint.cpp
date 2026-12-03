@@ -10,6 +10,7 @@
 #include "cube.h"
 #include "bot.h"
 
+extern int modernbots;
 vec v_debuggoal = g_vecZero;
 
 CACWaypointClass WaypointClass;
@@ -1893,16 +1894,11 @@ COMMAND(botsheadtodebuggoal, "");
 
 bool CBot::FindWaypoint()
 {
-     waypoint_s *wp, *wpselect;
-     int index;
-     float distance, min_distance[3];
-     waypoint_s *min_wp[3];
+     waypoint_s *wp, *wpselect = NULL, *fallback_wp = NULL;
+     float best_score = -1e6f, best_fallback_dist = 9999.0f;
 
-     for (index=0; index < 3; index++)
-     {
-          min_distance[index] = 9999.0;
-          min_wp[index] = NULL;
-     }
+     const float fx = cosf(RAD * (m_pMyEnt->yaw - 90.0f));
+     const float fy = sinf(RAD * (m_pMyEnt->yaw - 90.0f));
 
      TLinkedList<node_s *>::node_s *pNode = m_pCurrentWaypoint->pNode->ConnectedWPs.GetFirst();
 
@@ -1916,76 +1912,55 @@ bool CBot::FindWaypoint()
           }
 
           wp = GetWPFromNode(pNode->Entry);
-          if (!wp)
+          if (!wp || wp == m_pCurrentWaypoint || IsFailedWaypoint(wp))
           {
                pNode = pNode->next;
                continue;
           }
 
-          // if index is not a current or recent previous waypoint...
-          if ((wp != m_pCurrentWaypoint) &&
-              (wp != m_pPrevWaypoints[0]) &&
-              (wp != m_pPrevWaypoints[1]) &&
-              (wp != m_pPrevWaypoints[2]) &&
-              (wp != m_pPrevWaypoints[3]) &&
-              (wp != m_pPrevWaypoints[4]))
+          float dist = GetDistance(wp->pNode->v_origin);
+          bool is_recent = (wp == m_pPrevWaypoints[0] ||
+                            wp == m_pPrevWaypoints[1] ||
+                            wp == m_pPrevWaypoints[2] ||
+                            wp == m_pPrevWaypoints[3] ||
+                            wp == m_pPrevWaypoints[4]);
+
+          if (is_recent)
           {
-               // find the distance from the bot to this waypoint
-               distance = GetDistance(wp->pNode->v_origin);
-
-               if (distance < min_distance[0])
+               if (dist < best_fallback_dist)
                {
-                    min_distance[2] = min_distance[1];
-                    min_wp[2] = min_wp[1];
-
-                    min_distance[1] = min_distance[0];
-                    min_wp[1] = min_wp[0];
-
-                    min_distance[0] = distance;
-                    min_wp[0] = wp;
+                    best_fallback_dist = dist;
+                    fallback_wp = wp;
                }
-               else if (distance < min_distance [1])
-               {
-                    min_distance[2] = min_distance[1];
-                    min_wp[2] = min_wp[1];
-
-                    min_distance[1] = distance;
-                    min_wp[1] = wp;
-               }
-               else if (distance < min_distance[2])
-               {
-                    min_distance[2] = distance;
-                    min_wp[2] = wp;
-               }
+               pNode = pNode->next;
+               continue;
           }
+
+          vec to_wp(wp->pNode->v_origin.x - m_pMyEnt->o.x,
+                    wp->pNode->v_origin.y - m_pMyEnt->o.y, 0.0f);
+          float len2d = to_wp.magnitudexy();
+          float dot = (len2d > 0.01f) ? ((to_wp.x * fx + to_wp.y * fy) / len2d) : 0.0f;
+          float dz = wp->pNode->v_origin.z - m_pMyEnt->o.z;
+
+          float score = dot * 18.0f;
+          if (dist >= 5.0f && dist <= 26.0f) score += 8.0f;
+          else if (dist < 3.5f) score -= 10.0f;
+          if (dz > JUMP_HEIGHT + 2.0f) score -= 20.0f;
+          if (::IsVisible(m_pMyEnt->o, wp->pNode->v_origin, NULL, false, true)) score += 6.0f;
+          else score -= 25.0f;
+          score += RandomFloat(0.0f, 12.0f);
+
+          if (score > best_score)
+          {
+               best_score = score;
+               wpselect = wp;
+          }
+
           pNode = pNode->next;
      }
 
-     wpselect = NULL;
-
-     // about 20% of the time choose a waypoint at random
-     // (don't do this any more often than every 10 seconds)
-
-     if ((RandomLong(1, 100) <= 20) && (m_iRandomWaypointTime <= lastmillis))
-     {
-          m_iRandomWaypointTime = lastmillis + 10000;
-
-          if (min_wp[2])
-               index = RandomLong(0, 2);
-          else if (min_wp[1])
-               index = RandomLong(0, 1);
-          else if (min_wp[0])
-               index = 0;
-          else
-               return false;  // no waypoints found!
-
-          wpselect = min_wp[index];
-     }
-     else
-     {
-          // use the closest waypoint that has been recently used
-          wpselect = min_wp[0];
-     }
+     if (!wpselect)
+          wpselect = fallback_wp;
 
      if (wpselect)  // was a waypoint found?
      {
@@ -2008,7 +1983,17 @@ bool CBot::HeadToWaypoint()
           return false; // Can't head to waypoint
 
      bool Touching = false;
-     float WPDist = GetDistance(m_pCurrentWaypoint->pNode->v_origin);
+     const vec &wp_pos = m_pCurrentWaypoint->pNode->v_origin;
+     float WPDist = GetDistance(wp_pos);
+     float WP2DDist = Get2DDistance(wp_pos);
+     float WPZDiff = fabsf(wp_pos.z - m_pMyEnt->o.z);
+
+     // Bail immediately if bot is directly above/below a waypoint on another floor
+     if (WP2DDist <= 4.0f && WPZDiff > 5.5f)
+     {
+          MarkFailedWaypoint(m_pCurrentWaypoint);
+          return false;
+     }
 
 #ifndef RELEASE_BUILD
      if (m_pCurrentGoalWaypoint && m_vGoal==g_vecZero)
@@ -2016,24 +2001,27 @@ bool CBot::HeadToWaypoint()
 #endif
 
      // did the bot run past the waypoint? (prevent the loop-the-loop problem)
-     if ((m_fPrevWaypointDistance > 1.0) && (WPDist > m_fPrevWaypointDistance) &&
-         (WPDist <= 5.0f))
+     if ((m_fPrevWaypointDistance > 1.0f) && (WPDist > m_fPrevWaypointDistance) &&
+         (WP2DDist <= 5.5f) && (WPZDiff <= 5.5f))
+          Touching = true;
+     // prevent orbiting closely around a waypoint when turning sharply
+     else if (!m_pCurrentGoalWaypoint && WP2DDist <= 5.5f && WPZDiff <= 5.5f && m_fYawToTurn > 45.0f)
           Touching = true;
      // bot needs to be close for jump and trigger waypoints
      else if ((m_pCurrentWaypoint->pNode->iFlags & W_FL_JUMP) ||
                 (m_pCurrentWaypoint->pNode->iFlags & W_FL_TRIGGER))
-          Touching = (WPDist <= 1.5f);
+          Touching = (WP2DDist <= 1.8f && WPZDiff <= 4.5f);
      else if (m_pCurrentWaypoint->pNode->iFlags & W_FL_TELEPORT)
-          Touching = (WPDist <= 4.0f);
+          Touching = (WP2DDist <= 4.0f && WPZDiff <= 5.5f);
      // are we close enough to a target waypoint...
-     else if (WPDist <= 3.0f)
+     else if (WP2DDist <= 3.0f && WPZDiff <= 5.5f)
      {
           if (!m_pCurrentGoalWaypoint || (m_pCurrentWaypoint != m_pCurrentGoalWaypoint) ||
-               IsVisible(m_vGoal) || (WPDist <= 1.5f))
+               IsVisible(m_vGoal) || (WP2DDist <= 1.5f))
                Touching = true;
           // If the bot has a goal check if he can see his next wp
           if (m_pCurrentGoalWaypoint && (m_pCurrentGoalWaypoint != m_pCurrentWaypoint) &&
-             !m_AStarNodeList.Empty() && (WPDist >= 1.0f) &&
+             !m_AStarNodeList.Empty() && (WP2DDist >= 1.0f) &&
              !IsVisible(m_AStarNodeList.GetFirst()->Entry->pNode->v_origin))
                Touching = false;
      }
@@ -2122,36 +2110,18 @@ bool CBot::HeadToWaypoint()
                     return false;
                }
           }
-          m_iWaypointHeadPauseTime = lastmillis + 75;
-          m_iWaypointTime += 75;
+          if (!modernbots)
+               m_iWaypointHeadPauseTime = lastmillis + 75;
      }
 
-     // keep turning towards the waypoint...
-     /*if (m_pCurrentWaypoint->pNode->iFlags & W_FL_FLOOD)
-     {UNDONE?
-          vec aim = m_pCurrentWaypoint->pNode->v_origin;
-          aim.x+=0.5f;
-          aim.y+=0.5f;
-          AimToVec(aim);
-     }
-     else*/
-          AimToVec(m_pCurrentWaypoint->pNode->v_origin);
+     AimToVec(m_pCurrentWaypoint->pNode->v_origin);
 
      if (m_fYawToTurn <= 25.0f)
           m_iWaypointHeadLastTurnLessTime = lastmillis;
 
-     // Bot had to turn much for a while?
-     if ((m_iWaypointHeadLastTurnLessTime > 0) &&
-         (m_iWaypointHeadLastTurnLessTime < (lastmillis - 1000)))
-     {
-          m_iWaypointHeadPauseTime = lastmillis + 200;
-          m_iWaypointTime += 200;
-     }
-
-     if (m_iWaypointHeadPauseTime >= lastmillis)
+     if ((m_fYawToTurn > 65.0f && (lastmillis - m_iWaypointTime) < 900) || m_iWaypointHeadPauseTime >= lastmillis)
      {
           m_pMyEnt->move = 0;
-          //conoutf("Pause in HeadToWaypoint()");
      }
      else
      {
@@ -2159,7 +2129,7 @@ bool CBot::HeadToWaypoint()
           vec from = m_pMyEnt->o;
           from.z -= (m_pMyEnt->eyeheight - 1.25f);
           float flEndDist;
-          if (!IsVisible(from, FORWARD, 3.0f, false, &flEndDist) &&
+          if (!IsVisible(from, FORWARD, 3.0f, false, &flEndDist, true) &&
               (GetDistance(from, m_pCurrentWaypoint->pNode->v_origin) > flEndDist))
           {
                m_pMyEnt->jumpnext = true;
@@ -2187,13 +2157,13 @@ bool CBot::HeadToWaypoint()
                // Check left
                from = m_pMyEnt->o;
                from.sub(dir);
-               if (IsVisible(from, FORWARD, 3.0f, false, &flLeftDist))
+               if (IsVisible(from, FORWARD, 3.0f, false, &flLeftDist, true))
                     flLeftDist = -1.0f;
 
                // Check right
                from = m_pMyEnt->o;
                from.add(dir);
-               if (IsVisible(from, FORWARD, 3.0f, false, &flRightDist))
+               if (IsVisible(from, FORWARD, 3.0f, false, &flRightDist, true))
                     flRightDist = -1.0f;
 
                if ((flLeftDist != -1.0f) && (flRightDist != -1.0f))
@@ -2342,8 +2312,7 @@ bool CBot::AStar()
      static TLinkedList<node_s *>::node_s *pPath = NULL;
      static bool bPathFailed;
 
-     iMaxCycles = BotManager.m_iFrameTime / 10;
-     if (iMaxCycles < 10) iMaxCycles = 10;
+     iMaxCycles = max(256, BotManager.m_iFrameTime * 4);
      //condebug("MaxCycles: %d", iMaxCycles);
      iCurrentCycles = 0;
      bPathFailed = false;
@@ -2470,7 +2439,7 @@ bool CBot::AStar()
 
                if (!n2->bIsOpen[0])
                {
-                    m_AStarOpenList[0].AddEntry(n2, n2->g[1] + GetDistance(n2->pNode->v_origin,
+                    m_AStarOpenList[0].AddEntry(n2, n2->g[0] + GetDistance(n2->pNode->v_origin,
                                                  m_pCurrentGoalWaypoint->pNode->v_origin));
                     n2->bIsOpen[0] = true;
                }
@@ -2715,9 +2684,10 @@ bool CBot::CurrentWPIsValid()
      }
 
      // check if the bot has been trying to get to this waypoint for a while...
-     if ((m_iWaypointTime + 5000) < lastmillis)
+     if ((m_iWaypointTime + 4000) < lastmillis)
      {
           condebug("Invalid WP: time over");
+          MarkFailedWaypoint(m_pCurrentWaypoint);
           return false;
      }
 
@@ -2763,9 +2733,9 @@ waypoint_s *CBot::GetWPFromNode(node_s *pNode)
 waypoint_s *CBot::GetNearestWaypoint(vec v_src, float flRange)
 {
      TLinkedList<waypoint_s *>::node_s *p;
-     waypoint_s *pNearest = NULL;
+     waypoint_s *pNearest = NULL, *pFallback = NULL;
      short i, j, MinI, MaxI, MinJ, MaxJ, Offset = (short)ceil(flRange / MAX_MAP_GRIDS);
-     float flNearestDist = 9999.99f, flDist;
+     float flNearestDist = 9999.99f, flFallbackDist = 9999.99f, flDist;
 
      WaypointClass.GetNodeIndexes(v_src, &i, &j);
      MinI = i - Offset;
@@ -2790,19 +2760,28 @@ waypoint_s *CBot::GetNearestWaypoint(vec v_src, float flRange)
 
                while(p)
                {
-                    if (p->Entry->pNode->iFlags & W_FL_FLOOD)
+                    if ((p->Entry->pNode->iFlags & W_FL_FLOOD) || IsFailedWaypoint(p->Entry))
                     {
                          p = p->next;
                          continue;
                     }
 
                     flDist = GetDistance(v_src, p->Entry->pNode->v_origin);
-                    if ((flDist < flNearestDist) && (flDist <= flRange))
+                    if (flDist <= flRange)
                     {
-                         if (::IsVisible(v_src, p->Entry->pNode->v_origin, NULL))
+                         bool reachable_height = (p->Entry->pNode->v_origin.z - v_src.z) <= (JUMP_HEIGHT + 3.0f);
+                         if (::IsVisible(v_src, p->Entry->pNode->v_origin, NULL, false, true))
                          {
-                              pNearest = p->Entry;
-                              flNearestDist = flDist;
+                              if (reachable_height && flDist < flNearestDist)
+                              {
+                                   pNearest = p->Entry;
+                                   flNearestDist = flDist;
+                              }
+                              else if (flDist < flFallbackDist)
+                              {
+                                   pFallback = p->Entry;
+                                   flFallbackDist = flDist;
+                              }
                          }
                     }
 
@@ -2810,7 +2789,7 @@ waypoint_s *CBot::GetNearestWaypoint(vec v_src, float flRange)
                }
           }
      }
-     return pNearest;
+     return pNearest ? pNearest : pFallback;
 }
 
 waypoint_s *CBot::GetNearestTriggerWaypoint(vec v_src, float flRange)
@@ -2908,9 +2887,9 @@ void CBot::SyncWaypoints()
 waypoint_s *CBot::GetNearestFloodWP(vec v_origin, float flRange)
 {
      TLinkedList<waypoint_s *>::node_s *p;
-     waypoint_s *pNearest = NULL;
+     waypoint_s *pNearest = NULL, *pFallback = NULL;
      short i, j, MinI, MaxI, MinJ, MaxJ, Offset = (short)ceil(flRange / MAX_MAP_GRIDS);
-     float flNearestDist = 9999.99f, flDist;
+     float flNearestDist = 9999.99f, flFallbackDist = 9999.99f, flDist;
 
      WaypointClass.GetNodeIndexes(v_origin, &i, &j);
      MinI = i - Offset;
@@ -2935,19 +2914,28 @@ waypoint_s *CBot::GetNearestFloodWP(vec v_origin, float flRange)
 
                while(p)
                {
-                    if (!(p->Entry->pNode->iFlags & W_FL_FLOOD))
+                    if (!(p->Entry->pNode->iFlags & W_FL_FLOOD) || IsFailedWaypoint(p->Entry))
                     {
                          p = p->next;
                          continue;
                     }
 
                     flDist = GetDistance(v_origin, p->Entry->pNode->v_origin);
-                    if ((flDist < flNearestDist) && (flDist <= flRange))
+                    if (flDist <= flRange)
                     {
-                         if (::IsVisible(v_origin, p->Entry->pNode->v_origin, NULL))
+                         bool reachable_height = (p->Entry->pNode->v_origin.z - v_origin.z) <= (JUMP_HEIGHT + 3.0f);
+                         if (::IsVisible(v_origin, p->Entry->pNode->v_origin, NULL, false, true))
                          {
-                              pNearest = p->Entry;
-                              flNearestDist = flDist;
+                              if (reachable_height && flDist < flNearestDist)
+                              {
+                                   pNearest = p->Entry;
+                                   flNearestDist = flDist;
+                              }
+                              else if (flDist < flFallbackDist)
+                              {
+                                   pFallback = p->Entry;
+                                   flFallbackDist = flDist;
+                              }
                          }
                     }
 
@@ -2955,7 +2943,7 @@ waypoint_s *CBot::GetNearestFloodWP(vec v_origin, float flRange)
                }
           }
      }
-     return pNearest;
+     return pNearest ? pNearest : pFallback;
 }
 
 waypoint_s *CBot::GetNearestTriggerFloodWP(vec v_origin, float flRange)

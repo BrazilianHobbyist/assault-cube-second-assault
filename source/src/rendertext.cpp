@@ -1,6 +1,25 @@
 // rendertext.cpp: font rendering
 
 #include "cube.h"
+#include <stddef.h>
+
+extern bool hasVBO;
+extern int usevbo;
+extern PFNGLGENBUFFERSPROC    glGenBuffers_;
+extern PFNGLDELETEBUFFERSPROC glDeleteBuffers_;
+extern PFNGLBINDBUFFERPROC    glBindBuffer_;
+extern PFNGLBUFFERDATAPROC    glBufferData_;
+extern PFNGLBUFFERSUBDATAPROC glBufferSubData_;
+
+static GLuint text_vbo = 0;
+static size_t text_vbo_cap = 0;
+
+void cleanuptextvbo()
+{
+    if(text_vbo && glDeleteBuffers_) glDeleteBuffers_(1, &text_vbo);
+    text_vbo = 0;
+    text_vbo_cap = 0;
+}
 
 int VIRTW;
 bool ignoreblinkingbit = false; // for remote-n-temp override of '\fb'
@@ -102,12 +121,22 @@ void draw_textf(const char *fstr, int left, int top, ...)
     draw_text(str, left, top);
 }
 
+struct textvertex
+{
+    float x, y, u, v;
+    uchar r, g, b, a;
+};
+
+static vector<textvertex> textverts;
+static uchar cur_text_r = 255, cur_text_g = 255, cur_text_b = 255, cur_text_a = 255;
+
 inline int draw_char_contd(font &f, font::charinfo &info, int charcode, int x, int y)
 {
-    glTexCoord2f(info.left,  info.top   ); glVertex2f(x,          y);
-    glTexCoord2f(info.right, info.top   ); glVertex2f(x + info.w, y);
-    glTexCoord2f(info.right, info.bottom); glVertex2f(x + info.w, y + info.h);
-    glTexCoord2f(info.left,  info.bottom); glVertex2f(x,          y + info.h);
+    const float x0 = float(x), y0 = float(y), x1 = float(x + info.w), y1 = float(y + info.h);
+    textverts.add({ x0, y0, info.left,  info.top,    cur_text_r, cur_text_g, cur_text_b, cur_text_a });
+    textverts.add({ x1, y0, info.right, info.top,    cur_text_r, cur_text_g, cur_text_b, cur_text_a });
+    textverts.add({ x1, y1, info.right, info.bottom, cur_text_r, cur_text_g, cur_text_b, cur_text_a });
+    textverts.add({ x0, y1, info.left,  info.bottom, cur_text_r, cur_text_g, cur_text_b, cur_text_a });
 
     xtraverts += 4;
     return info.w;
@@ -170,16 +199,16 @@ static void text_color(char c, char *stack, int size, int &sp, bvec color, int a
         else stack[sp] = c;
         switch(iabs(stack[sp]))
         {
-            case '0': color = bvec( 2,  255,  128 ); break;   // green: player talk
-            case '1': color = bvec( 96,  160, 255 ); break;   // blue: team chat
-            case '2': color = bvec( 255, 192,  64 ); break;   // yellow: gameplay action messages, only actions done by players - 230 230 20 too bright
-            case '3': color = bvec( 255,  64,  64 ); break;   // red: important errors and notes
-            case '4': color = bvec( 128, 128, 128 ); break;   // gray
-            case '5': color = bvec( 255, 255, 255 ); break;   // white
+            case '0': color = bvec( 110, 212, 138 ); break;   // sage-emerald: player talk / positive
+            case '1': color = bvec(  96, 168, 232 ); break;   // tactical blue: team chat / armor
+            case '2': color = bvec( 226, 168,  54 ); break;   // muted brass: gameplay action messages
+            case '3': color = bvec( 230,  88,  78 ); break;   // coral-crimson: alerts / CLA
+            case '4': color = bvec( 154, 168, 159 ); break;   // sage-grey: secondary text
+            case '5': color = bvec( 238, 242, 236 ); break;   // crisp off-white
             case '6': color = bvec(  96,  48,   0 ); break;   // dark brown
-            case '7': color = bvec( 153,  51,  51 ); break;   // dark red: dead admin
-            case '8': color = bvec( 192,  64, 192 ); break;   // magenta
-            case '9': color = bvec( 255, 102,   0 ); break;   // orange
+            case '7': color = bvec( 168,  68,  64 ); break;   // muted dark red: dead admin
+            case '8': color = bvec( 192,  84, 192 ); break;   // magenta
+            case '9': color = bvec( 240, 128,  48 ); break;   // tactical orange
 
             case 'A':color = bvec( 0xff, 0xb7, 0xb7); break;   // red set
             case 'B':color = bvec( 0xCC, 0x33, 0x33); break;   //
@@ -211,17 +240,20 @@ static void text_color(char c, char *stack, int size, int &sp, bvec color, int a
             case 'W':color = bvec( 0x66, 0x33, 0x66); break;   //
             case 'X':color = bvec( 0xFF, 0x01, 0xD5); break;   //
 
-            case 'Y':color = bvec( 0xC7, 0xD1, 0xE2); break;   // lt gray
-            case 'Z':color = bvec( 0x32, 0x32, 0x32); break;   // dark gray
+            case 'Y':color = bvec( 199, 209, 204); break;      // cool sage lt gray
+            case 'Z':color = bvec(  96, 108, 100); break;      // readable slate gray
 
-            case 'u': color = bvec(120, 240, 120); break;   // stats: green
-            case 'v': color = bvec(120, 120, 240); break;   // stats: blue
-            case 'w': color = bvec(230, 230, 110); break;   // stats: yellow
-            case 'x': color = bvec(250, 100, 100); break;   // stats: red
+            case 'u': color = bvec(110, 212, 138); break;      // stats: green
+            case 'v': color = bvec( 96, 168, 232); break;      // stats: blue
+            case 'w': color = bvec(226, 168,  54); break;      // stats: yellow
+            case 'x': color = bvec(230,  88,  78); break;      // stats: red
         }
         int b = (int) (sinf(lastmillis / 200.0f) * 115.0f);
         b = stack[sp] > 0 ? 100 : min(iabs(b), 100);
-        glColor4ub(color.x, color.y, color.z, (a * b) / 100);
+        cur_text_r = color.x;
+        cur_text_g = color.y;
+        cur_text_b = color.z;
+        cur_text_a = uchar((a * b) / 100);
     }
 }
 
@@ -313,6 +345,7 @@ void text_endcolumns()
 
 int text_visible(const char *str, int hitx, int hity, int maxwidth)
 {
+    if(!curfont) return 0;
     #define TEXTINDEX(idx)
     #define TEXTTAB(idx) TEXTGETCOLUMN
     #define TEXTWHITE(idx) if(y+FONTH > hity && x >= hitx) return idx;
@@ -336,6 +369,7 @@ int text_visible(const char *str, int hitx, int hity, int maxwidth)
 //inverse of text_visible
 void text_pos(const char *str, int cursor, int &cx, int &cy, int maxwidth)
 {
+    if(!curfont) { cx = 0; cy = 0; return; }
     #define TEXTINDEX(idx) if(idx == cursor) { cx = x; cy = y; break; }
     #define TEXTTAB(idx) TEXTGETCOLUMN
     #define TEXTWHITE(idx)
@@ -360,6 +394,7 @@ void text_pos(const char *str, int cursor, int &cx, int &cy, int maxwidth)
 
 void text_bounds(const char *str, int &width, int &height, int maxwidth)
 {
+    if(!curfont) { width = 0; height = FONTH; return; }
     #define TEXTINDEX(idx)
     #define TEXTTAB(idx) TEXTSETCOLUMN
     #define TEXTWHITE(idx)
@@ -384,6 +419,7 @@ void text_bounds(const char *str, int &width, int &height, int maxwidth)
 
 void draw_text(const char *str, int left, int top, int r, int g, int b, int a, int cursor, int maxwidth)
 {
+    if(!curfont) return;
 #define TEXTINDEX(idx) if(idx == cursor) { cx = x; cy = y; cc = str[idx]; }
 #define TEXTTAB(idx) TEXTGETCOLUMN
 #define TEXTWHITE(idx)
@@ -397,17 +433,72 @@ void draw_text(const char *str, int left, int top, int r, int g, int b, int a, i
     int colorpos = 0, cx = INT_MIN, cy = 0, cc = ' ';
     colorstack[0] = 'c'; //indicate user color
     igraphbatch.setsize(0);
+    textverts.setsize(0);
+    cur_text_r = uchar(color.x);
+    cur_text_g = uchar(color.y);
+    cur_text_b = uchar(color.z);
+    cur_text_a = uchar(a);
     glBlendFunc(GL_SRC_ALPHA, curfont->tex->bpp==32 ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
     glBindTexture(GL_TEXTURE_2D, curfont->tex->id);
-    glBegin(GL_QUADS);
-    glColor4ub(color.x, color.y, color.z, a);
     TEXTSKELETON
-    glEnd();
+    if(textverts.length() > 0)
+    {
+        // Subtle 1-pass drop shadow for crisp contrast on bright desert maps (skip icon/digit fonts & additive fonts)
+        const bool is_icon_font = curfont->name && (!strcmp(curfont->name, "radaricons") || !strcmp(curfont->name, "serverquality") || !strcmp(curfont->name, "bargraphs") || !strcmp(curfont->name, "huddigits"));
+        if(curfont->tex->bpp == 32 && !is_icon_font && a >= 48)
+        {
+            const int n = textverts.length();
+            textverts.pad(n);
+            memmove(textverts.getbuf() + n, textverts.getbuf(), size_t(n) * sizeof(textvertex));
+            textvertex *dst = textverts.getbuf();
+            const textvertex *src = textverts.getbuf() + n;
+            loopk(n)
+            {
+                dst[k] = src[k];
+                dst[k].x += 2.5f;
+                dst[k].y += 2.5f;
+                dst[k].r = 6;
+                dst[k].g = 9;
+                dst[k].b = 8;
+                dst[k].a = uchar((int(src[k].a) * 118) >> 8);
+            }
+        }
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        if(hasVBO && usevbo)
+        {
+            if(!text_vbo) glGenBuffers_(1, &text_vbo);
+            glBindBuffer_(GL_ARRAY_BUFFER, text_vbo);
+            const size_t used_bytes = size_t(textverts.length()) * sizeof(textvertex);
+            if(used_bytes > text_vbo_cap)
+                text_vbo_cap = max(used_bytes, text_vbo_cap ? text_vbo_cap * 2 : size_t(16 * 1024));
+            glBufferData_(GL_ARRAY_BUFFER, text_vbo_cap, NULL, GL_STREAM_DRAW);
+            glBufferSubData_(GL_ARRAY_BUFFER, 0, used_bytes, textverts.getbuf());
+            glVertexPointer(2, GL_FLOAT, sizeof(textvertex), (const void *)offsetof(textvertex, x));
+            glTexCoordPointer(2, GL_FLOAT, sizeof(textvertex), (const void *)offsetof(textvertex, u));
+            glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(textvertex), (const void *)offsetof(textvertex, r));
+            glDrawArrays(GL_QUADS, 0, textverts.length());
+            glBindBuffer_(GL_ARRAY_BUFFER, 0);
+        }
+        else
+        {
+            const textvertex *tv = textverts.getbuf();
+            glVertexPointer(2, GL_FLOAT, sizeof(textvertex), &tv->x);
+            glTexCoordPointer(2, GL_FLOAT, sizeof(textvertex), &tv->u);
+            glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(textvertex), &tv->r);
+            glDrawArrays(GL_QUADS, 0, textverts.length());
+        }
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+    }
+    glColor4ub(cur_text_r, cur_text_g, cur_text_b, cur_text_a);
     if(cursor >= 0)
     {
         if(cx == INT_MIN) { cx = x; cy = y; }
         if(maxwidth != -1 && cx >= maxwidth) { cx = 0; cy += FONTH; }
-        int cw = curfont->chars.inrange(cc-33) ? curfont->chars[cc-33].w + 1 : curfont->defaultw;
+        int cw = curfont->chars.inrange(cc-curfont->skip) ? curfont->chars[cc-curfont->skip].w + 1 : curfont->defaultw;
         rendercursor(left+cx, top+cy, cw);
     }
     render_igraphs();
@@ -446,6 +537,7 @@ void cutcolorstring(char *text, int maxlen)
 
 bool filterunrenderables(char *s)
 {
+    if(!curfont) return false;
     bool res = false;
     char *d = s;
     while(*s)

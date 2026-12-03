@@ -42,3 +42,12 @@ profile/*
 logs/*
 private/*
 .DS_Store
+build/
+bin_win64/
+bin_win32/ac_client.exe
+bin_win32/ac_client.lib
+bin_win32/ac_client.exp
+source/vcpp/Release/
+source/vcpp/Debug/
+source/vcpp/Profile/
+source/vcpp/Standalone/

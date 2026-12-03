@@ -26,7 +26,7 @@ struct vertmodel : model
 
         void setframes(const animstate &as)
         {
-            int time = lastmillis-as.basetime;
+            int time = max(0, lastmillis-as.basetime);
             fr1 = (int)(double(time)/as.speed); // round to full frames
             t = (time-double(fr1)*as.speed)/as.speed; // progress of the frame, value from 0.0f to 1.0f
             ASSERT(t >= 0.0f);
@@ -89,6 +89,14 @@ struct vertmodel : model
 
     struct part;
 
+    static vec4 basecolor;
+    static vector<lightvert> normcolorbuf;
+
+    static void setbasecolor(float r, float g, float b, float a = 1.0f)
+    {
+        basecolor = vec4(r, g, b, a);
+    }
+
     typedef tristrip::drawcall drawcall;
 
     struct dyncacheentry : modelcacheentry<dyncacheentry>
@@ -127,6 +135,7 @@ struct vertmodel : model
         char *name;
         part *owner;
         vec *verts;
+        vec *norms;
         tcvert *tcverts;
         bb *bbs;
         ushort *shareverts;
@@ -147,7 +156,7 @@ struct vertmodel : model
         GLuint statlist;
         int statlen;
 
-        mesh() : name(0), owner(0), verts(0), tcverts(0), bbs(0), shareverts(0), tris(0), skin(notexture), tex(0), dynidx(0), dyndraws(0), statlist(0)
+        mesh() : name(0), owner(0), verts(0), norms(0), tcverts(0), bbs(0), shareverts(0), tris(0), skin(notexture), tex(0), dynidx(0), dyndraws(0), statlist(0)
         {
         }
 
@@ -155,6 +164,7 @@ struct vertmodel : model
         {
             DELETEA(name);
             DELETEA(verts);
+            DELETEA(norms);
             DELETEA(tcverts);
             DELETEA(bbs);
             DELETEA(shareverts);
@@ -409,19 +419,68 @@ struct vertmodel : model
 
             const glmatrixf &m = matrixstack[matrixpos];
             lightvert *v = d->verts();
+            uchar alpha = (uchar)clamp(int(basecolor.w * 255.0f + 0.5f), 0, 255);
             loopi(numverts)
             {
-                int x = (int)m.transformx(*buf), y = (int)m.transformy(*buf);
+                int x = clamp((int)m.transformx(*buf), 0, ssize - 1);
+                int y = clamp((int)m.transformy(*buf), 0, ssize - 1);
                 const sqr *s = S(x, y);
                 v->r = s->r;
                 v->g = s->g;
                 v->b = s->b;
-                v->a = 255;
+                v->a = alpha;
                 v++;
                 buf++;
             }
             if(d->verts() == lastcolorarray) lastcolorarray = (void *)-1;
             return d;
+        }
+
+        lightvert *shadevertexes(anpos &cur, anpos *prev, float ai_t)
+        {
+            if(!norms || numverts <= 0) return NULL;
+            normcolorbuf.setsize(0);
+            lightvert *out = normcolorbuf.pad(numverts);
+
+            const vec *n1 = &norms[cur.fr1 * numverts];
+            const vec *n2 = &norms[cur.fr2 * numverts];
+            const vec *pn1 = prev ? &norms[prev->fr1 * numverts] : NULL;
+            const vec *pn2 = prev ? &norms[prev->fr2 * numverts] : NULL;
+
+            const glmatrixf &m = matrixstack[matrixpos];
+            const float br = basecolor.x * 255.0f;
+            const float bg = basecolor.y * 255.0f;
+            const float bb_col = basecolor.z * 255.0f;
+            const uchar ba = (uchar)clamp(int(basecolor.w * 255.0f + 0.5f), 0, 255);
+
+            loopi(numverts)
+            {
+                vec n = (cur.fr1 == cur.fr2) ? n1[i] : vec(n2[i]).sub(n1[i]).mul(cur.t).add(n1[i]);
+                if(pn1)
+                {
+                    vec pn = (prev->fr1 == prev->fr2) ? pn1[i] : vec(pn2[i]).sub(pn1[i]).mul(prev->t).add(pn1[i]);
+                    n = vec(n).sub(pn).mul(ai_t).add(pn);
+                }
+
+                float wx = n.x * m.v[0] + n.y * m.v[4] + n.z * m.v[8];
+                float wy = n.x * m.v[1] + n.y * m.v[5] + n.z * m.v[9];
+                float wz = n.x * m.v[2] + n.y * m.v[6] + n.z * m.v[10];
+                float len2 = wx * wx + wy * wy + wz * wz;
+                float invlen = len2 > 1e-8f ? 1.0f / sqrtf(len2) : 0.0f;
+                wx *= invlen;
+                wy *= invlen;
+                wz *= invlen;
+
+                float hemi = 0.5f + 0.5f * wz;
+                float key = max(0.0f, wx * 0.38f - wy * 0.54f + wz * 0.75f);
+                float shade = 0.78f + 0.18f * hemi + 0.12f * key;
+
+                out[i].r = (uchar)clamp(int(br * shade + 0.5f), 0, 255);
+                out[i].g = (uchar)clamp(int(bg * shade + 0.5f), 0, 255);
+                out[i].b = (uchar)clamp(int(bb_col * shade + 0.5f), 0, 255);
+                out[i].a = ba;
+            }
+            return out;
         }
 
         void getcurbb(bb &b, animstate &as, anpos &cur, anpos *prev, float ai_t)
@@ -521,8 +580,12 @@ struct vertmodel : model
                     if(d) d->locked = false;
                     if(l) vlight = l->verts();
                 }
+                else if(norms && !isstat && !stenciling)
+                {
+                    vlight = shadevertexes(cur, prev, ai_t);
+                }
             }
-            if(lastcolorarray != vlight)
+            if(lastcolorarray != vlight || (vlight && vlight == normcolorbuf.getbuf()))
             {
                 if(vlight)
                 {
@@ -592,6 +655,93 @@ struct vertmodel : model
             {
                 weldverts();
                 findneighbors();
+            }
+        }
+
+        void calcnorms(float creasecos = 0.35f)
+        {
+            if(norms || numverts <= 0 || numtris <= 0 || !owner || owner->numframes <= 1) return;
+            if(!shareverts) weldverts();
+
+            norms = new vec[owner->numframes * numverts];
+
+            // Build CSR adjacency from welded vertex -> incident triangle indices
+            vector<int> counts;
+            counts.pad(numverts);
+            memset(counts.getbuf(), 0, numverts * sizeof(int));
+            loopi(numtris) loopk(3) counts[shareverts[tris[i].vert[k]]]++;
+
+            vector<int> offsets;
+            offsets.pad(numverts + 1);
+            int total = 0;
+            loopi(numverts) { offsets[i] = total; total += counts[i]; }
+            offsets[numverts] = total;
+
+            vector<int> adj;
+            adj.pad(total);
+            memset(counts.getbuf(), 0, numverts * sizeof(int));
+            loopi(numtris) loopk(3)
+            {
+                ushort sv = shareverts[tris[i].vert[k]];
+                adj[offsets[sv] + counts[sv]++] = i;
+            }
+
+            // Also build direct (unwelded) vertex -> triangle adjacency for per-corner reference normal
+            vector<int> dcounts;
+            dcounts.pad(numverts);
+            memset(dcounts.getbuf(), 0, numverts * sizeof(int));
+            loopi(numtris) loopk(3) dcounts[tris[i].vert[k]]++;
+            vector<int> doffsets;
+            doffsets.pad(numverts + 1);
+            int dtotal = 0;
+            loopi(numverts) { doffsets[i] = dtotal; dtotal += dcounts[i]; }
+            doffsets[numverts] = dtotal;
+            vector<int> dadj;
+            dadj.pad(dtotal);
+            memset(dcounts.getbuf(), 0, numverts * sizeof(int));
+            loopi(numtris) loopk(3)
+            {
+                ushort v = tris[i].vert[k];
+                dadj[doffsets[v] + dcounts[v]++] = i;
+            }
+
+            vector<vec> fnorms;
+            fnorms.pad(numtris);
+            vector<vec> unorms;
+            unorms.pad(numtris);
+
+            loopi(owner->numframes)
+            {
+                const vec *fverts = &verts[i * numverts];
+                loopj(numtris)
+                {
+                    const tri &t = tris[j];
+                    vec fn;
+                    fn.cross(vec(fverts[t.vert[1]]).sub(fverts[t.vert[0]]), vec(fverts[t.vert[2]]).sub(fverts[t.vert[0]]));
+                    fnorms[j] = fn;
+                    float m = fn.magnitude();
+                    unorms[j] = m > 1e-6f ? vec(fn).div(m) : vec(0, 0, 1);
+                }
+
+                vec *out = &norms[i * numverts];
+                loopj(numverts)
+                {
+                    vec refn(0, 0, 0);
+                    for(int p = doffsets[j]; p < doffsets[j + 1]; p++) refn.add(fnorms[dadj[p]]);
+                    float rm = refn.magnitude();
+                    if(rm > 1e-6f) refn.div(rm);
+                    else refn = vec(0, 0, 1);
+
+                    vec acc(0, 0, 0);
+                    ushort sv = shareverts[j];
+                    for(int p = offsets[sv]; p < offsets[sv + 1]; p++)
+                    {
+                        int ti = adj[p];
+                        if(unorms[ti].dot(refn) > creasecos) acc.add(fnorms[ti]);
+                    }
+                    float am = acc.magnitude();
+                    out[j] = am > 1e-6f ? acc.div(am) : refn;
+                }
             }
         }
 
@@ -715,7 +865,7 @@ struct vertmodel : model
                 m = meshes[0];
             }
             if(numverts < 1) return false;
-            loopi(numverts) if(verts[i] < 0 || verts[i] > m->numverts) return false;
+            loopi(numverts) if(verts[i] < 0 || verts[i] >= m->numverts) return false;
 
             tag *ntags = new tag[(numtags + 1)*numframes];
             ntags[numtags].name = newstring(name);
@@ -818,6 +968,24 @@ struct vertmodel : model
             matrix[15] = 1.0f;
         }
 
+        static int animinterpms(int anim)
+        {
+            switch(anim & ANIM_INDEX)
+            {
+                case ANIM_ATTACK:
+                case ANIM_CROUCH_ATTACK:
+                case ANIM_PAIN:
+                case ANIM_CROUCH_PAIN:
+                case ANIM_JUMP:
+                case ANIM_LAND:
+                case ANIM_WAVE:
+                case ANIM_POINT:
+                    return min(animationinterpolationtime, 75);
+                default:
+                    return animationinterpolationtime;
+            }
+        }
+
         bool calcanimstate(int anim, int varseed, float speed, int basetime, dynent *d, animstate &as)
         {
             as.anim = anim;
@@ -855,14 +1023,16 @@ struct vertmodel : model
 
             if(d && index<2)
             {
+                const int anim_mask = ANIM_INDEX | ANIM_LOOP | ANIM_REVERSE;
+                const int interp_ms = animinterpms(as.anim);
                 if(d->lastmodel[index]!=this || d->lastanimswitchtime[index]==-1 || lastmillis-d->lastrendered>animationinterpolationtime)
                 {
                     d->current[index] = as;
                     d->lastanimswitchtime[index] = lastmillis-animationinterpolationtime*2;
                 }
-                else if(d->current[index] != as)
+                else if(d->current[index] != as || (d->current[index].anim & anim_mask) != (as.anim & anim_mask))
                 {
-                    if(lastmillis-d->lastanimswitchtime[index]>animationinterpolationtime/2) d->prev[index] = d->current[index];
+                    if(lastmillis-d->lastanimswitchtime[index] > interp_ms/2) d->prev[index] = d->current[index];
                     d->current[index] = as;
                     d->lastanimswitchtime[index] = lastmillis;
                 }
@@ -883,11 +1053,13 @@ struct vertmodel : model
             cur.setframes(d && index<2 ? d->current[index] : as);
 
             float ai_t = 0;
-            bool doai = !(anim&ANIM_NOINTERP) && d && index<2 && lastmillis-d->lastanimswitchtime[index]<animationinterpolationtime && d->prev[index].range>0;
+            const int interp_ms = d && index < 2 ? animinterpms(d->current[index].anim) : animationinterpolationtime;
+            bool doai = !(anim&ANIM_NOINTERP) && d && index<2 && interp_ms > 0 && lastmillis-d->lastanimswitchtime[index]<interp_ms && d->prev[index].range>0;
             if(doai)
             {
                 prev.setframes(d->prev[index]);
-                ai_t = (lastmillis-d->lastanimswitchtime[index])/(float)animationinterpolationtime;
+                float raw_t = clamp((lastmillis-d->lastanimswitchtime[index])/(float)interp_ms, 0.0f, 1.0f);
+                ai_t = raw_t * raw_t * (3.0f - 2.0f * raw_t);
             }
 
             glPushMatrix();
@@ -1219,6 +1391,11 @@ struct vertmodel : model
             loopv(meshes) meshes[i]->calcneighbors();
         }
 
+        void calcnorms()
+        {
+            loopv(meshes) meshes[i]->calcnorms();
+        }
+
         void calcbbs()
         {
             loopv(meshes) meshes[i]->calcbbs();
@@ -1287,6 +1464,11 @@ struct vertmodel : model
         loopv(parts) parts[i]->calcbbs();
     }
 
+    void calcnorms()
+    {
+        loopv(parts) parts[i]->calcnorms();
+    }
+
     static bool enablealphablend, enablealphatest, enabledepthmask, enableoffset;
     static GLuint lasttex;
     static float lastalphatest;
@@ -1323,6 +1505,8 @@ float vertmodel::lastalphatest = -1;
 void *vertmodel::lastvertexarray = NULL, *vertmodel::lasttexcoordarray = NULL, *vertmodel::lastcolorarray = NULL;
 glmatrixf vertmodel::matrixstack[32];
 int vertmodel::matrixpos = 0;
+vec4 vertmodel::basecolor(1.0f, 1.0f, 1.0f, 1.0f);
+vector<vertmodel::lightvert> vertmodel::normcolorbuf;
 
 VARF(mdldyncache, 1, 2, 32, vertmodel::dynalloc.resize(mdldyncache<<20));
 VARF(mdlstatcache, 1, 1, 32, vertmodel::statalloc.resize(mdlstatcache<<20));

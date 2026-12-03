@@ -12,6 +12,12 @@
 
 #include "cube.h"
 #include "bot.h"
+#include "gunplay.h"
+#include "weapon_variants.h"
+
+VARP(modernbots, 0, 1, 1);
+// Non-persistent tactical AI debug overlay (session-only, off by default so no X-ray tags leak into normal play)
+VAR(botai_debug, 0, 0, 1);
 
 extern weaponinfo_s WeaponInfoTable[MAX_WEAPONS];
 
@@ -484,7 +490,7 @@ bool CBot::HuntEnemy(void)
         else if (BestPosIndexFromBot > -1)
         {
             m_vPrevHuntLocation = m_vHuntLocation;
-            m_vHuntLocation = m_pMyEnt->history.getpos(BestPosIndexFromEnemy);
+            m_vHuntLocation = m_pMyEnt->history.getpos(BestPosIndexFromBot);
             bNew = true;
             m_fPrevHuntDist = 0.0f;
         }
@@ -505,9 +511,6 @@ bool CBot::HuntEnemy(void)
     else
         condebug("New hunt pos");
 
-    // Aim to position
-    //AimToVec(m_vHuntLocation);
-
     int iMoveDir = GetDirection(GetViewAngles(), m_pMyEnt->o, m_vHuntLocation);
 
     if (iMoveDir != DIR_NONE)
@@ -516,90 +519,40 @@ bool CBot::HuntEnemy(void)
         m_iCombatNavTime = lastmillis + 125;
     }
 
-    bool aimtopos = true;
-
-    if ((lastmillis - m_iSawEnemyTime) > 1500)
-    {
-        if (m_iLookAroundDelay < lastmillis)
-        {
-            if (m_iLookAroundTime > lastmillis)
-            {
-                if (m_iLookAroundUpdateTime < lastmillis)
-                {
-                    float flAddAngle;
-                    if (m_bLookLeft) flAddAngle = RandomFloat(-110, -80);
-                    else flAddAngle = RandomFloat(80, 110);
-                    m_pMyEnt->targetyaw = WrapYZAngle(m_pMyEnt->targetyaw + flAddAngle);
-                    m_iLookAroundUpdateTime = lastmillis + RandomLong(400, 800);
-                }
-                aimtopos = false;
-            }
-            else if (m_iLookAroundTime > 0)
-            {
-                m_iLookAroundTime = 0;
-                m_iLookAroundDelay = lastmillis + RandomLong(750, 1000);
-            }
-            else
-                m_iLookAroundTime = lastmillis + RandomLong(2200, 3200);
-        }
-    }
-
-    if (aimtopos)
-        AimToVec(m_vHuntLocation);
-
+    AimToVec(m_vHuntLocation);
     debugbeam(m_pMyEnt->o, m_vHuntLocation);
 
-    if (m_fYawToTurn <= 25.0f)
-        m_iHuntLastTurnLessTime = lastmillis;
+    m_fPrevHuntDist = GetDistance(m_vHuntLocation);
+    m_iHuntPauseTime = 0;
 
-    // Bot had to turn much for a while?
-    if ((m_iHuntLastTurnLessTime > 0) &&  (m_iHuntLastTurnLessTime < (lastmillis - 1000)))
+    // Check if bot has to jump over a wall...
+    if (CheckJump())
+        m_pMyEnt->jumpnext = true;
+    else // Check if bot has to jump to reach this location
     {
-        m_iHuntPauseTime = lastmillis + 200;
-    }
-
-    if (m_iHuntPauseTime >= lastmillis)
-    {
-        m_pMyEnt->move = 0;
-        m_fPrevHuntDist = 0.0f;
-    }
-    else
-    {
-        // Check if bot has to jump over a wall...
-        if (CheckJump())
-            m_pMyEnt->jumpnext = true;
-        else // Check if bot has to jump to reach this location
+        float flHeightDiff = m_vHuntLocation.z - m_pMyEnt->o.z;
+        bool bToHigh = false;
+        if (Get2DDistance(m_vHuntLocation) <= 2.0f)
         {
-            float flHeightDiff = m_vHuntLocation.z - m_pMyEnt->o.z;
-            bool bToHigh = false;
-            if (Get2DDistance(m_vHuntLocation) <= 2.0f)
+            if (flHeightDiff >= 1.5f)
             {
-                if (flHeightDiff >= 1.5f)
+                if (flHeightDiff <= JUMP_HEIGHT)
                 {
-                    if (flHeightDiff <= JUMP_HEIGHT)
-                    {
-#ifndef RELEASE_BUILD
-                        char sz[64];
-                        sprintf(sz, "OldPos z diff: %f", m_vHuntLocation.z-m_pMyEnt->o.z);
-                        condebug(sz);
-#endif
-                        // Jump if close to pos and the pos is high
-                        m_pMyEnt->jumpnext = true;
-                    }
-                    else
-                        bToHigh = true;
+                    m_pMyEnt->jumpnext = true;
                 }
+                else
+                    bToHigh = true;
             }
+        }
 
-            if (bToHigh)
-            {
-                m_pHuntTarget = NULL;
-                m_vPrevHuntLocation = m_vHuntLocation;
-                m_vHuntLocation = g_vecZero;
-                m_fPrevHuntDist = 0.0f;
-                m_iHuntDelay = lastmillis + 3500;
-                return false;
-            }
+        if (bToHigh)
+        {
+            m_pHuntTarget = NULL;
+            m_vPrevHuntLocation = m_vHuntLocation;
+            m_vHuntLocation = g_vecZero;
+            m_fPrevHuntDist = 0.0f;
+            m_iHuntDelay = lastmillis + 3500;
+            return false;
         }
     }
 
@@ -631,6 +584,8 @@ void CBot::ShootEnemy()
     if(!IsVisible(m_pMyEnt->enemy)) return;
 
     m_iSawEnemyTime = lastmillis;
+    m_vLastSeenEnemyPos = m_pMyEnt->enemy->o;
+    m_iLastSeenEnemyTime = lastmillis;
 
     // Aim to enemy
     vec enemypos = GetEnemyPos(m_pMyEnt->enemy);
@@ -645,10 +600,10 @@ void CBot::ShootEnemy()
             // If the bot is using a sniper only shoot if crosshair is near the enemy
             if (WeaponInfoTable[m_pMyEnt->gunselect].eWeaponType == TYPE_SNIPER)
             {
-                float yawtoturn = fabs(WrapYZAngle(m_pMyEnt->yaw - m_pMyEnt->targetyaw));
-                float pitchtoturn = fabs(WrapYZAngle(m_pMyEnt->pitch - m_pMyEnt->targetpitch));
+                float yawtoturn = fabsf(ShortestAngleDiff(m_pMyEnt->targetyaw, m_pMyEnt->yaw));
+                float pitchtoturn = fabsf(m_pMyEnt->targetpitch - m_pMyEnt->pitch);
 
-                if ((yawtoturn > 5) || (pitchtoturn > 15)) // UNDONE: Should be skill based
+                if ((yawtoturn > 5.0f) || (pitchtoturn > 15.0f)) // UNDONE: Should be skill based
                     return;
             }
 
@@ -698,6 +653,17 @@ bool CBot::ChoosePreferredWeapon()
 
 int CBot::GetShootDelay()
 {
+    if(modernbots)
+    {
+        const int gw = m_pMyEnt->gunwait[m_pMyEnt->gunselect];
+        if(WeaponInfoTable[m_pMyEnt->gunselect].eWeaponType == TYPE_AUTO && m_pMyEnt->enemy)
+        {
+            const float dist = GetDistance(m_pMyEnt->enemy->o);
+            if(dist > 22.0f && rnd(5) == 0)
+                return gw + int(RandomFloat(0.10f, 0.24f) * 1000.0f);
+        }
+        return gw;
+    }
     // UNDONE
     return m_pMyEnt->gunwait[m_pMyEnt->gunselect];
     if ((WeaponInfoTable[m_pMyEnt->gunselect].eWeaponType == TYPE_MELEE) ||
@@ -730,7 +696,7 @@ void CBot::CheckScope()
     {
         sniper->setscope(true);
     }
-    else if(m_pMyEnt->scoping && lastmillis - sniper->scoped_since < MINSCOPETIME)
+    else if(m_pMyEnt->scoping && (!m_pMyEnt->enemy || lastmillis - sniper->scoped_since >= MINSCOPETIME))
     {
         sniper->setscope(false);
     }
@@ -746,8 +712,10 @@ void CBot::MainAI()
     m_pMyEnt->strafe = 0;
 
     // Whatever the bot is doing, check for needed crouch
-    if(CheckCrouch()) m_pMyEnt->trycrouch = true;
-    else m_pMyEnt->trycrouch = false;
+    if(CheckCrouch() || (m_iCombatCrouchUntil > lastmillis && m_pMyEnt->onfloor && m_iUnstickUntil <= lastmillis))
+        m_pMyEnt->trycrouch = true;
+    else
+        m_pMyEnt->trycrouch = false;
 
     if (!BotManager.BotsShoot() && m_pMyEnt->enemy)
         m_pMyEnt->enemy = NULL; // Clear enemy when bots may not shoot
@@ -764,6 +732,7 @@ void CBot::MainAI()
     }
     if (BotManager.BotsShoot() && FindEnemy()) // Combat
     {
+        m_iInvestigateUntil = 0;
         CheckReload();
         CheckScope();
         AddDebugText("has enemy");
@@ -779,8 +748,54 @@ void CBot::MainAI()
         }
 
         m_eCurrentBotState = STATE_ENEMY;
+        m_szTacticalState = (m_iCoverUntil > lastmillis) ? "COVER" : "COMBAT";
         if (!CheckJump())
             DoCombatNav();
+    }
+    else if (modernbots && BotManager.BotsShoot() && !m_pMyEnt->enemy &&
+             m_iLastSeenEnemyTime > 0 &&
+             (lastmillis - m_iLastSeenEnemyTime) >= 350 &&
+             (lastmillis - m_iLastSeenEnemyTime) <= 2400 &&
+             m_pMyEnt->mag[GUN_GRENADE] > 0 && m_sSkillNr <= 2 &&
+             (lastmillis - m_iLastNadeThrowTime) > 6500 &&
+             GetDistance(m_vLastSeenEnemyPos) >= 12.0f &&
+             GetDistance(m_vLastSeenEnemyPos) <= 34.0f &&
+             IsVisible(m_pMyEnt->o, FORWARD, 5.0f, false, NULL, true))
+    {
+        // Flush enemy hiding behind corner with grenade
+        m_szTacticalState = "FLUSH_NADE";
+        m_iLastNadeThrowTime = lastmillis;
+        AimToVec(m_vLastSeenEnemyPos);
+        m_pMyEnt->targetpitch = clamp(m_pMyEnt->targetpitch + 10.0f, -20.0f, 35.0f);
+        if(m_pMyEnt->weaponsel->type != GUN_GRENADE && SelectGun(GUN_GRENADE))
+        {
+            m_iShootDelay = lastmillis + 180;
+        }
+        else if(m_pMyEnt->weaponsel->type == GUN_GRENADE)
+        {
+            m_pMyEnt->attacking = true;
+            vec throw_targ = m_vLastSeenEnemyPos;
+            throw_targ.z += 2.5f;
+            shoot(m_pMyEnt, throw_targ);
+            m_pMyEnt->attacking = false;
+        }
+    }
+    else if (modernbots && m_iInvestigateUntil > lastmillis && m_vHeardPos != g_vecZero)
+    {
+        CheckReload();
+        CheckScope();
+        m_szTacticalState = "INVESTIGATE";
+        if (Get2DDistance(m_vHeardPos) < 4.5f)
+        {
+            m_iInvestigateUntil = 0;
+            m_pMyEnt->targetyaw = WrapYZAngle(m_pMyEnt->yaw + 45.0f);
+        }
+        else
+        {
+            AimToVec(m_vHeardPos);
+            m_pMyEnt->move = 1;
+            if(CheckJump()) m_pMyEnt->jumpnext = true;
+        }
     }
     else if (CheckHunt() && HuntEnemy())
     {
@@ -788,6 +803,7 @@ void CBot::MainAI()
         CheckScope();
         AddDebugText("Hunting to %s", m_pHuntTarget->name);
         m_eCurrentBotState = STATE_HUNT;
+        m_szTacticalState = "HUNT";
     }
     // Heading to an interesting entity(ammo, armour etc)
     else if (CheckItems())
@@ -795,16 +811,20 @@ void CBot::MainAI()
         CheckReload();
         AddDebugText("has ent");
         m_eCurrentBotState = STATE_ENT;
+        m_szTacticalState = "ITEMS";
     }
     else if (m_classicsp && DoSPStuff()) // Home to goal, find/follow friends etc.
     {
 
         AddDebugText("SP stuff");
         m_eCurrentBotState = STATE_SP;
+        m_szTacticalState = "SP";
     }
     else // Normal navigation
     {
         CheckReload();
+        CheckScope();
+        m_szTacticalState = "NAV";
         if (m_eCurrentBotState != STATE_NORMAL)
         {
             m_vGoal = g_vecZero;
@@ -816,8 +836,8 @@ void CBot::MainAI()
 
         AddDebugText("normal nav");
 
-        // Make sure the bot looks straight forward and not up or down
-        m_pMyEnt->pitch = 0;
+        // Smoothly level look pitch while navigating
+        m_pMyEnt->targetpitch = 0.0f;
 
         // if it is time to look for a waypoint AND if there are waypoints in this
         // level...
@@ -828,8 +848,12 @@ void CBot::MainAI()
             {
                 if (m_iLookForWaypointTime <= lastmillis)
                 {
-                    // find the nearest reachable waypoint
-                    waypoint_s *pWP = GetNearestWaypoint(10.0f);
+                    // find the nearest reachable waypoint (expand radius + flood fallback)
+                    waypoint_s *pWP = GetNearestWaypoint(14.0f);
+                    if (!pWP) pWP = GetNearestWaypoint(28.0f);
+#ifdef WP_FLOOD
+                    if (!pWP) pWP = GetNearestFloodWP(12.0f);
+#endif
 
                     if (pWP && (pWP != m_pCurrentWaypoint))
                     {
@@ -842,7 +866,7 @@ void CBot::MainAI()
                     else
                         ResetWaypointVars();
 
-                    m_iLookForWaypointTime = lastmillis + 250;
+                    m_iLookForWaypointTime = lastmillis + 200;
                 }
             }
             else
@@ -887,18 +911,86 @@ void CBot::MainAI()
 
 void CBot::DoCombatNav()
 {
+    if (modernbots && m_pMyEnt->enemy &&
+        (m_pMyEnt->health < 35 || m_pMyEnt->weaponsel->reloading))
+    {
+        if (m_iCoverUntil <= lastmillis)
+        {
+            static const float kCoverRelYaw[6] = { -90.0f, 90.0f, -135.0f, 135.0f, 180.0f, -55.0f };
+            vec best_cover = g_vecZero;
+            float best_score = -1e6f;
+            for (int c = 0; c < 6; c++)
+            {
+                vec dir = vec(cosf(RAD * (m_pMyEnt->yaw + kCoverRelYaw[c] - 90.0f)),
+                              sinf(RAD * (m_pMyEnt->yaw + kCoverRelYaw[c] - 90.0f)), 0.0f);
+                const float dist_try = (c < 4) ? 6.5f : 8.0f;
+                vec mid = m_pMyEnt->o; mid.x += dir.x * (dist_try * 0.45f); mid.y += dir.y * (dist_try * 0.45f);
+                vec cand = m_pMyEnt->o; cand.x += dir.x * dist_try; cand.y += dir.y * dist_try;
+                if (!bot_probe_clear(m_pMyEnt, mid, true) || !bot_probe_clear(m_pMyEnt, cand, true))
+                    continue;
+                float sc = 10.0f;
+                if (!::IsVisible(cand, m_pMyEnt->enemy->o, NULL)) sc += 50.0f;
+                sc += min(cand.dist(m_pMyEnt->enemy->o) * 0.4f, 12.0f);
+                if (sc > best_score) { best_score = sc; best_cover = cand; }
+            }
+            if (best_score > 40.0f)
+            {
+                m_vCoverPos = best_cover;
+                m_iCoverUntil = lastmillis + RandomLong(950, 1450);
+            }
+        }
+        if (m_iCoverUntil > lastmillis && m_vCoverPos != g_vecZero)
+        {
+            m_szTacticalState = "COVER";
+            if (Get2DDistance(m_vCoverPos) > 1.8f)
+            {
+                int dir = GetDirection(GetViewAngles(), m_pMyEnt->o, m_vCoverPos);
+                if (dir != DIR_NONE)
+                {
+                    m_iMoveDir = dir;
+                    SetMoveDir(dir, false);
+                }
+            }
+            else
+            {
+                ResetMoveSpeed();
+                if (m_pMyEnt->onfloor) m_iCombatCrouchUntil = max(m_iCombatCrouchUntil, lastmillis + 350);
+            }
+            return;
+        }
+    }
+
     if (m_iCombatNavTime > lastmillis)
     {
-        // If bot has a lower skill and has to turn much, wait
-        if ((m_sSkillNr > 2) && (m_fYawToTurn > 90.0f))
+        // If bot has a lower skill and has to turn much, briefly steady aim
+        if ((m_sSkillNr > 2) && (m_fYawToTurn > 110.0f))
         {
             ResetMoveSpeed();
         }
         else
         {
             SetMoveDir(m_iMoveDir, false);
+            // Abort combat strafe early if heading into a wall/clip
+            float yaw = m_pMyEnt->yaw;
+            vec wish(
+                float(m_pMyEnt->move) * cosf(RAD * (yaw - 90.0f)) + float(m_pMyEnt->strafe) * cosf(RAD * (yaw - 180.0f)),
+                float(m_pMyEnt->move) * sinf(RAD * (yaw - 90.0f)) + float(m_pMyEnt->strafe) * sinf(RAD * (yaw - 180.0f)),
+                0.0f
+            );
+            if(wish.magnitudexy() > 0.01f)
+            {
+                wish.normalize();
+                vec probe = m_pMyEnt->o;
+                probe.x += wish.x * 1.6f;
+                probe.y += wish.y * 1.6f;
+                if(!bot_probe_clear(m_pMyEnt, probe, true))
+                {
+                    m_iCombatNavTime = 0;
+                }
+            }
         }
-        return;
+        if (m_iCombatNavTime > lastmillis)
+            return;
     }
 
     if (m_bCombatJump)
@@ -1020,7 +1112,8 @@ void CBot::DoCombatNav()
     }
 
     // High skill and enemy is close?
-    if ((m_sSkillNr <= 1) && (m_fYawToTurn < 80.0f) && (flDist <= 20.0f) &&
+    if (!(modernbots && gunplay_is_cod_physics()) &&
+        (m_sSkillNr <= 1) && (m_fYawToTurn < 80.0f) && (flDist <= 20.0f) &&
         (m_iCombatJumpDelay < lastmillis))
     {
         // Randomly jump a bit, to avoid some basic firepower ;)
@@ -1095,11 +1188,24 @@ void CBot::DoCombatNav()
 
     flDist = Get2DDistance(m_pMyEnt->enemy->o);
 
-    // Out of desired range for current weapon?
-    if ((flDist <= WeaponInfoTable[m_pMyEnt->gunselect].flMinDesiredDistance) ||
-        (flDist >= WeaponInfoTable[m_pMyEnt->gunselect].flMaxDesiredDistance))
+    float minDD = WeaponInfoTable[m_pMyEnt->gunselect].flMinDesiredDistance;
+    float maxDD = WeaponInfoTable[m_pMyEnt->gunselect].flMaxDesiredDistance;
+    if (modernbots)
     {
-        if (flDist >= WeaponInfoTable[m_pMyEnt->gunselect].flMaxDesiredDistance)
+        const int g = m_pMyEnt->gunselect;
+        if (g == GUN_SHOTGUN && weapon_variant_is_slug(m_pMyEnt, g))
+        { minDD = 6.0f; maxDD = 38.0f; }
+        else if (g == GUN_CARBINE && weapon_variant_is_iron_bolt(m_pMyEnt, g))
+        { minDD = 18.0f; maxDD = 85.0f; }
+        else if (g == GUN_SNIPER && weapon_variant_is_semi_sniper(m_pMyEnt, g))
+        { minDD = 14.0f; maxDD = 75.0f; }
+    }
+
+    // Out of desired range for current weapon?
+    if ((flDist <= minDD) ||
+        (flDist >= maxDD))
+    {
+        if (flDist >= maxDD)
         {
             m_iMoveDir = FORWARD;
         }
@@ -1114,7 +1220,7 @@ void CBot::DoCombatNav()
         // Is it furthest or farthest? bleh
         float flFurthestDist = 0;
         int bestdir = -1, dir = 0;
-        bool moveback = (m_pMyEnt->move == -1);
+        bool moveback = ((m_iMoveDir & BACKWARD) != 0);
 
         for(int j=-45;j<=45;j+=45)
         {
@@ -1132,7 +1238,7 @@ void CBot::DoCombatNav()
             forward.mul(40);
             dest.add(forward);
 
-            TraceLine(o, dest, m_pMyEnt, false, &tr);
+            TraceLine(o, dest, m_pMyEnt, false, &tr, false, true);
 
             //debugbeam(origin, end);
             flDist = GetDistance(tr.end);
@@ -1164,7 +1270,7 @@ void CBot::DoCombatNav()
         if (m_iMoveDir != DIR_NONE)
         {
             SetMoveDir(m_iMoveDir, false);
-            m_iCombatNavTime = lastmillis + 500;
+            m_iCombatNavTime = lastmillis + 400;
         }
     }
     else if (m_pBotSkill->bCircleStrafe) // Circle strafe when in desired range...
@@ -1173,43 +1279,68 @@ void CBot::DoCombatNav()
         vec angles, end, forward, right, up;
         TMultiChoice<int> StrafeDirChoices;
 
-        // Check the left side...
-        angles = GetViewAngles();
-        angles.y = WrapYZAngle(angles.y - 75.0f); // Not 90 degrees because the bot
-                                          // doesn't strafe in a straight line
-                                          // (aims still to enemy).
+        const float yaw = m_pMyEnt->yaw;
+        vec probeL = m_pMyEnt->o;
+        probeL.x += cosf(RAD * (yaw - 180.0f)) * 2.2f;
+        probeL.y += sinf(RAD * (yaw - 180.0f)) * 2.2f;
+        if (bot_probe_clear(m_pMyEnt, probeL, true))
+        {
+            angles = GetViewAngles();
+            angles.x = 0.0f;
+            angles.y = WrapYZAngle(angles.y - 75.0f);
+            AnglesToVectors(angles, forward, right, up);
+            end = m_pMyEnt->o;
+            forward.mul(15.0f);
+            end.add(forward);
+            TraceLine(m_pMyEnt->o, end, m_pMyEnt, true, &tr, false, true);
+            StrafeDirChoices.Insert(LEFT, max(1, (int)GetDistance(m_pMyEnt->o, tr.end)));
+        }
 
-        AnglesToVectors(angles, forward, right, up);
-        end = m_pMyEnt->o;
-        forward.mul(15.0f);
-        end.add(forward);
+        vec probeR = m_pMyEnt->o;
+        probeR.x -= cosf(RAD * (yaw - 180.0f)) * 2.2f;
+        probeR.y -= sinf(RAD * (yaw - 180.0f)) * 2.2f;
+        if (bot_probe_clear(m_pMyEnt, probeR, true))
+        {
+            angles = GetViewAngles();
+            angles.x = 0.0f;
+            angles.y = WrapYZAngle(angles.y + 75.0f);
+            AnglesToVectors(angles, forward, right, up);
+            end = m_pMyEnt->o;
+            forward.mul(15.0f);
+            end.add(forward);
+            TraceLine(m_pMyEnt->o, end, m_pMyEnt, true, &tr, false, true);
+            StrafeDirChoices.Insert(RIGHT, max(1, (int)GetDistance(m_pMyEnt->o, tr.end)));
+        }
 
-        TraceLine(m_pMyEnt->o, end, m_pMyEnt, true, &tr);
-        StrafeDirChoices.Insert(LEFT, (int)GetDistance(m_pMyEnt->o, tr.end));
+        vec probeB = m_pMyEnt->o;
+        probeB.x -= cosf(RAD * (yaw - 90.0f)) * 2.2f;
+        probeB.y -= sinf(RAD * (yaw - 90.0f)) * 2.2f;
+        if (bot_probe_clear(m_pMyEnt, probeB, true))
+        {
+            StrafeDirChoices.Insert(BACKWARD, 3);
+        }
 
-        // Check the right side...
-        angles = GetViewAngles();
-        angles.y = WrapYZAngle(angles.y + 75.0f); // Not 90 degrees because the bot
-                                          // doesn't strafe in a straight line
-                                          // (aims still to enemy).
-
-        AnglesToVectors(angles, forward, right, up);
-        end = m_pMyEnt->o;
-        forward.mul(15.0f);
-        end.add(forward);
-
-        TraceLine(m_pMyEnt->o, end, m_pMyEnt, true, &tr);
-        StrafeDirChoices.Insert(RIGHT, (int)GetDistance(m_pMyEnt->o, tr.end));
+        if (modernbots && flDist > 18.0f && m_sSkillNr <= 2 && m_pMyEnt->onfloor &&
+            (WeaponInfoTable[m_pMyEnt->gunselect].eWeaponType == TYPE_SNIPER ||
+             WeaponInfoTable[m_pMyEnt->gunselect].eWeaponType == TYPE_AUTO) &&
+            rnd(4) == 0)
+        {
+            m_iCombatCrouchUntil = lastmillis + RandomLong(450, 900);
+        }
 
         int StrafeDir;
         if (StrafeDirChoices.GetSelection(StrafeDir))
         {
             m_iMoveDir = StrafeDir;
             SetMoveDir(StrafeDir, false);
-            m_iCombatNavTime = lastmillis + RandomLong(1500, 3000);
+            m_iCombatNavTime = lastmillis + RandomLong(450, 950);
+        }
+        else
+        {
+            ResetMoveSpeed();
         }
     }
-    else // Bot can't circle strafe(low skill), just stand still
+    else // Bot can't circle strafe(low skill), hold ground cleanly
         ResetMoveSpeed();
 }
 
@@ -1272,7 +1403,7 @@ bool CBot::CheckStuck()
         dir.mul(3);
         dest.sub(dir);
 
-        TraceLine(m_pMyEnt->o, dest, m_pMyEnt, false, &tr);
+        TraceLine(m_pMyEnt->o, dest, m_pMyEnt, true, &tr, false, true);
         //debugbeam(m_pMyEnt->o, end);
 
         if (!tr.collided)
@@ -1289,7 +1420,7 @@ bool CBot::CheckStuck()
         dir.mul(3);
         dest.add(dir);
 
-        TraceLine(m_pMyEnt->o, dest, m_pMyEnt, true, &tr);
+        TraceLine(m_pMyEnt->o, dest, m_pMyEnt, true, &tr, false, true);
         //debugbeam(m_pMyEnt->o, end);
 
         if (!tr.collided)
@@ -1300,13 +1431,13 @@ bool CBot::CheckStuck()
             return true;
         }
 
-        // Check if bot can turn 180 degrees
+        // Check if bot can turn 180 degrees (check behind!)
         dir = forward;
         dest = m_pMyEnt->o;
         dir.mul(3);
-        dest.add(dir);
+        dest.sub(dir);
 
-        TraceLine(m_pMyEnt->o, dest, m_pMyEnt, true, &tr);
+        TraceLine(m_pMyEnt->o, dest, m_pMyEnt, true, &tr, false, true);
         //debugbeam(m_pMyEnt->o, end);
 
         if (!tr.collided)
@@ -1333,11 +1464,10 @@ bool CBot::CheckStuck()
 // Check if a near wall is blocking and we can jump over it
 bool CBot::CheckJump()
 {
+    if (!m_pMyEnt->onfloor) return false;
+
     bool bHasGoal = m_vGoal!=g_vecZero;
     float flGoalDist = (bHasGoal) ? GetDistance(m_vGoal) : 0.0f;
-
-//    if ((bHasGoal) && (flGoalDist < 2.0f))
-  //       return false; UNDONE?
 
     vec start = m_pMyEnt->o;
     float flTraceDist = 3.0f;
@@ -1345,12 +1475,12 @@ bool CBot::CheckJump()
     if (bHasGoal && (flGoalDist < flTraceDist))
         flTraceDist = flGoalDist;
 
-    // Something blocks at eye hight?
-    if (!IsVisible(start, FORWARD, flTraceDist, false))
+    // Something blocks at eye height?
+    if (!IsVisible(start, FORWARD, flTraceDist, false, NULL, true))
     {
-        // Check if the bot can jump over it
+        // Check if the bot has clear headroom above to jump over it
         start.z += (JUMP_HEIGHT - 1.0f);
-        if (IsVisible(start) && !IsVisible(start, FORWARD, flTraceDist, false))
+        if (IsVisible(start) && IsVisible(start, FORWARD, flTraceDist, false, NULL, true))
         {
             // Jump
             debugnav("High wall");
@@ -1364,10 +1494,8 @@ bool CBot::CheckJump()
         start.z -= 1.7f;
 
         // Trace was blocked?
-        if (!IsVisible(start, FORWARD, flTraceDist, false))
+        if (!IsVisible(start, FORWARD, flTraceDist, false, NULL, true))
         {
-            //debugbeam(start, end);
-
             // Jump
             debugnav("Low wall");
             m_pMyEnt->jumpnext = true;
@@ -1510,10 +1638,11 @@ void CBot::CheckFOV()
 
     //origin.z -= 1.5; // Slightly under eye level
 
-    // Scan 90 degrees FOV
+    // Scan 90 degrees horizontal FOV first
     for(int angle=-45;angle<=45;angle+=5)
     {
         src = MyAngles;
+        src.x = 0.0f;
         src.y = WrapYZAngle(src.y + angle);
 
         AnglesToVectors(src, forward, right, up);
@@ -1522,7 +1651,7 @@ void CBot::CheckFOV()
         forward.mul(40);
         dest.add(forward);
 
-        TraceLine(origin, dest, m_pMyEnt, false, &tr);
+        TraceLine(origin, dest, m_pMyEnt, false, &tr, false, true);
 
         //debugbeam(origin, end);
         flDist = GetDistance(tr.end);
@@ -1531,6 +1660,33 @@ void CBot::CheckFOV()
         {
             flFurthestDist = flDist;
             best = tr.end;
+        }
+    }
+
+    // In enclosed rooms (< 10 cubes ahead), widen scan to -135..+135 to find doorways/exits instead of circling walls
+    if (flFurthestDist < 10.0f)
+    {
+        for(int angle=-135;angle<=135;angle+=15)
+        {
+            if (angle >= -45 && angle <= 45) continue;
+            src = MyAngles;
+            src.x = 0.0f;
+            src.y = WrapYZAngle(src.y + angle);
+
+            AnglesToVectors(src, forward, right, up);
+
+            dest = origin;
+            forward.mul(40);
+            dest.add(forward);
+
+            TraceLine(origin, dest, m_pMyEnt, false, &tr, false, true);
+
+            flDist = GetDistance(tr.end);
+            if (flFurthestDist < flDist)
+            {
+                flFurthestDist = flDist;
+                best = tr.end;
+            }
         }
     }
 
@@ -1556,12 +1712,12 @@ void CBot::CheckFOV()
             AnglesToVectors(src, forward, right, up);
 
             vec start = origin;
-            start.z += 2.0f;
+            start.z += 2.6f;
             dest = start;
-            forward.mul(6);
+            forward.mul(4.5f);
             dest.add(forward);
 
-            TraceLine(start, dest, m_pMyEnt, false, &tr);
+            TraceLine(start, dest, m_pMyEnt, false, &tr, false, true);
             //debugbeam(start, end);
 
             if (!tr.collided)
@@ -1587,7 +1743,7 @@ void CBot::CheckFOV()
             forward.mul(4);
             dest.add(forward);
 
-            TraceLine(start, dest, m_pMyEnt, false, &tr);
+            TraceLine(start, dest, m_pMyEnt, false, &tr, false, true);
 
             // Trace was blocked?
             if (tr.collided)
@@ -1649,6 +1805,7 @@ void CBot::CheckFOV()
     if (flNearestHitDist <= 4.0f)
     {
         src = MyAngles;
+        src.x = 0.0f;
         src.y = WrapYZAngle(src.y - 45.0f);
         AnglesToVectors(src, forward, right, up);
 
@@ -1656,19 +1813,20 @@ void CBot::CheckFOV()
         forward.mul(4.0f);
         dest.add(forward);
 
-        TraceLine(origin, dest, m_pMyEnt, false, &tr);
+        TraceLine(origin, dest, m_pMyEnt, false, &tr, false, true);
 
         WallLeft = (tr.collided);
 
         src = MyAngles;
-        src.y += WrapYZAngle(src.y + 45.0f);
+        src.x = 0.0f;
+        src.y = WrapYZAngle(src.y + 45.0f);
         AnglesToVectors(src, forward, right, up);
 
         dest = origin;
         forward.mul(4.0f);
         dest.add(forward);
 
-        TraceLine(origin, dest, m_pMyEnt, false, &tr);
+        TraceLine(origin, dest, m_pMyEnt, false, &tr, false, true);
 
         if (WallLeft && tr.collided)
         {
@@ -1841,7 +1999,7 @@ bool CBot::IsReachable(vec to, float flMaxHeight)
     // is the destination close enough?
     //if (distance < REACHABLE_RANGE)
     {
-        if (IsVisible(to))
+        if (::IsVisible(from, to, NULL, false, true))
         {
             // Look if bot can 'fit trough'
             vec src = from, forward, right, up;
@@ -1851,11 +2009,12 @@ bool CBot::IsReachable(vec to, float flMaxHeight)
             vec temp = right;
             temp.mul(1.0f);
             src.sub(temp);
-            if (!::IsVisible(src, to)) return false;
+            if (!::IsVisible(src, to, NULL, false, true)) return false;
 
-            // Trace from 1 cube to the right
+            // Trace from 1 cube to the right (centered at from + right)
+            src = from;
             src.add(temp);
-            if (!::IsVisible(src, to)) return false;
+            if (!::IsVisible(src, to, NULL, false, true)) return false;
 
             if (UnderWater(from) && UnderWater(to))
             {
@@ -1936,13 +2095,48 @@ bool CBot::IsReachable(vec to, float flMaxHeight)
 
 void CBot::HearSound(int n, vec *o)
 {
-    // Has the bot already an enemy?
-    if (m_pMyEnt->enemy) return;
-
+    if (!o || m_pMyEnt->state != CS_ALIVE || m_pMyEnt->enemy) return;
 
     //fixmebot
     // Is the sound not interesting?
     if(n == S_DIE1 || n == S_DIE2) return;
+
+    if (modernbots)
+    {
+        const float dist = GetDistance(*o);
+        if (dist < 2.2f) return;
+
+        // Ignore sounds caused by nearby live teammates
+        if (m_teammode)
+        {
+            loopv(bots)
+            {
+                playerent *tm = bots[i];
+                if (tm && tm != m_pMyEnt && tm->state == CS_ALIVE && isteam(m_pMyEnt->team, tm->team) && GetDistance(*o, tm->o) < 3.2f)
+                    return;
+            }
+            if (player1 && player1->state == CS_ALIVE && isteam(m_pMyEnt->team, player1->team) && GetDistance(*o, player1->o) < 3.2f)
+                return;
+        }
+
+        float hear_range = 24.0f;
+        if (n == S_FEXPLODE) hear_range = 72.0f;
+        else if (n >= S_KNIFE && n <= S_ASSAULT) hear_range = 52.0f;
+        else if (n == S_GRENADEBOUNCE1 || n == S_GRENADEBOUNCE2) hear_range = 28.0f;
+        else if (n == S_FOOTSTEPS || n == S_WATERFOOTSTEPS) hear_range = 18.0f;
+
+        hear_range *= clamp(1.15f - 0.14f * float(m_sSkillNr), 0.50f, 1.20f);
+        if (!IsVisible(*o)) hear_range *= 0.55f;
+
+        if (dist <= hear_range)
+        {
+            m_vHeardPos = *o;
+            m_iHeardTime = lastmillis;
+            m_iInvestigateUntil = lastmillis + RandomLong(2800, 4600);
+            AimToVec(*o);
+        }
+        return;
+    }
 
     int soundvol = m_pBotSkill->iMaxHearVolume -
                        (int)(GetDistance(*o)*3*m_pBotSkill->iMaxHearVolume/255);
@@ -2012,5 +2206,366 @@ bool CBot::IsInFOV(const vec &o)
     flAngle = acos(flDot/(target.magnitude() * dir.magnitude()));
 
     return m_pBotSkill->iFov/2.0f >= flAngle/RAD;
+}
+
+static inline vec bot_yaw_dir(float yaw)
+{
+    return vec(cosf(RAD * (yaw - 90.0f)), sinf(RAD * (yaw - 90.0f)), 0.0f);
+}
+
+void CBot::MarkFailedWaypoint(waypoint_s *wp)
+{
+    if (!wp) return;
+    loopi(4)
+    {
+        if (m_FailedWPs[i] == wp)
+        {
+            m_FailedWPTime[i] = lastmillis;
+            return;
+        }
+    }
+    m_FailedWPs[m_iFailedWPIdx] = wp;
+    m_FailedWPTime[m_iFailedWPIdx] = lastmillis;
+    m_iFailedWPIdx = (m_iFailedWPIdx + 1) & 3;
+}
+
+bool CBot::IsFailedWaypoint(waypoint_s *wp)
+{
+    if (!wp) return false;
+    loopi(4)
+    {
+        if (m_FailedWPs[i] == wp && (lastmillis - m_FailedWPTime[i]) < 8000)
+            return true;
+    }
+    return false;
+}
+
+void CBot::BotSteerAroundObstacles()
+{
+    if (!m_pMyEnt || m_pMyEnt->state != CS_ALIVE) return;
+    if (m_eCurrentBotState == STATE_ENEMY) return;
+    if (UnderWater(m_pMyEnt->o)) return;
+    if (!m_pMyEnt->move && !m_pMyEnt->strafe) return;
+
+    const float yaw = m_pMyEnt->yaw;
+
+    // Maintain recent steer bias briefly if still clear to avoid left-right chatter
+    if (m_iSteerUntil > lastmillis && m_iSteerDir != DIR_NONE)
+    {
+        float side_yaw = yaw + ((m_iSteerDir & LEFT) ? -90.0f : 90.0f);
+        vec side_dir = bot_yaw_dir(side_yaw);
+        vec side_probe = m_pMyEnt->o;
+        side_probe.x += side_dir.x * 1.4f;
+        side_probe.y += side_dir.y * 1.4f;
+        if (bot_probe_clear(m_pMyEnt, side_probe, true))
+            SetMoveDir(m_iSteerDir, true);
+        else
+        {
+            m_iSteerUntil = 0;
+            m_iSteerDir = DIR_NONE;
+        }
+    }
+
+    vec wish(
+        float(m_pMyEnt->move) * cosf(RAD * (yaw - 90.0f)) + float(m_pMyEnt->strafe) * cosf(RAD * (yaw - 180.0f)),
+        float(m_pMyEnt->move) * sinf(RAD * (yaw - 90.0f)) + float(m_pMyEnt->strafe) * sinf(RAD * (yaw - 180.0f)),
+        0.0f
+    );
+    float mag = wish.magnitudexy();
+    if (mag < 0.01f) return;
+    wish.x /= mag;
+    wish.y /= mag;
+
+    vec probe1 = m_pMyEnt->o;
+    probe1.x += wish.x * 1.4f;
+    probe1.y += wish.y * 1.4f;
+
+    vec probe2 = m_pMyEnt->o;
+    probe2.x += wish.x * 2.6f;
+    probe2.y += wish.y * 2.6f;
+
+    if (bot_probe_clear(m_pMyEnt, probe1, true) && bot_probe_clear(m_pMyEnt, probe2, true))
+        return;
+
+    // 1. Blocked only by another player/bot -> deterministic teammate/player sidestep
+    if (bot_probe_clear(m_pMyEnt, probe1, false))
+    {
+        int pref = (BotManager.GetBotIndex(m_pMyEnt) & 1) ? LEFT : RIGHT;
+        int alt = (pref == LEFT) ? RIGHT : LEFT;
+        float py = yaw + (pref == LEFT ? -90.0f : 90.0f);
+        vec pd = bot_yaw_dir(py);
+        vec sp = m_pMyEnt->o;
+        sp.x += pd.x * 1.6f;
+        sp.y += pd.y * 1.6f;
+        int chosen = bot_probe_clear(m_pMyEnt, sp, true) ? pref : alt;
+        m_iSteerDir = chosen;
+        m_iSteerUntil = lastmillis + 220;
+        SetMoveDir(chosen, true);
+        return;
+    }
+
+    // 2. Low jumpable crate/step ahead?
+    if (m_pMyEnt->onfloor)
+    {
+        vec head_now = m_pMyEnt->o;
+        head_now.z += 2.6f;
+        vec jump_dest = probe1;
+        jump_dest.z += 2.6f;
+        if (bot_probe_clear(m_pMyEnt, head_now, false) && bot_probe_clear(m_pMyEnt, jump_dest, false))
+        {
+            m_pMyEnt->jumpnext = true;
+        }
+    }
+
+    // 3. Score left vs right avoidance corridors using engine-exact collision + trace distance
+    auto score_side = [&](float rel_angle) -> float
+    {
+        float ay = WrapYZAngle(yaw + rel_angle);
+        vec d = bot_yaw_dir(ay);
+        vec p1 = m_pMyEnt->o, p2 = m_pMyEnt->o;
+        p1.x += d.x * 1.8f; p1.y += d.y * 1.8f;
+        p2.x += d.x * 3.0f; p2.y += d.y * 3.0f;
+        float score = 0.0f;
+        if (bot_probe_clear(m_pMyEnt, p1, true)) score += 10.0f;
+        else return -1.0f;
+        if (bot_probe_clear(m_pMyEnt, p2, true)) score += 8.0f;
+        traceresult_s tr;
+        vec farp = m_pMyEnt->o;
+        farp.x += d.x * 14.0f; farp.y += d.y * 14.0f;
+        TraceLine(m_pMyEnt->o, farp, m_pMyEnt, true, &tr, false, true);
+        score += min(GetDistance(m_pMyEnt->o, tr.end), 14.0f);
+        return score;
+    };
+
+    float scoreL = max(score_side(-45.0f), score_side(-90.0f) * 0.9f);
+    float scoreR = max(score_side( 45.0f), score_side( 90.0f) * 0.9f);
+
+    int steer = (scoreL >= scoreR) ? LEFT : RIGHT;
+    m_iSteerDir = steer;
+    m_iSteerUntil = lastmillis + 180;
+    SetMoveDir(steer, true);
+
+    if (m_eCurrentBotState == STATE_NORMAL && !m_pCurrentWaypoint)
+    {
+        m_pMyEnt->targetyaw = WrapYZAngle(m_pMyEnt->targetyaw + (steer == LEFT ? -14.0f : 14.0f));
+    }
+}
+
+bool CBot::UpdateStuckDetection()
+{
+    if (!m_pMyEnt || m_pMyEnt->state != CS_ALIVE)
+        return false;
+
+    if (m_eCurrentBotState == STATE_ENEMY)
+    {
+        m_vMacroAnchor = m_pMyEnt->o;
+        m_iMacroAnchorTime = lastmillis;
+    }
+
+    if (!m_pMyEnt->move && !m_pMyEnt->strafe && m_iUnstickUntil <= lastmillis)
+    {
+        m_vStuckAnchor = m_pMyEnt->o;
+        m_iStuckAnchorTime = lastmillis;
+        m_iStuckLevel = 0;
+        return false;
+    }
+
+    if (m_iUnstickUntil > lastmillis)
+    {
+        SetMoveDir(m_iUnstickDir, false);
+        if (m_eCurrentBotState != STATE_ENEMY)
+        {
+            m_pMyEnt->targetyaw = m_fUnstickYaw;
+            m_pMyEnt->targetpitch = 0.0f;
+        }
+        return true;
+    }
+
+    bool macro_circle = false;
+    if (m_eCurrentBotState != STATE_ENEMY && (lastmillis - m_iMacroAnchorTime >= 2400))
+    {
+        float macro_moved = ::Get2DDistance(m_vMacroAnchor, m_pMyEnt->o);
+        m_vMacroAnchor = m_pMyEnt->o;
+        m_iMacroAnchorTime = lastmillis;
+        if (macro_moved < 6.5f)
+            macro_circle = true;
+    }
+
+    if (!macro_circle && (lastmillis - m_iStuckAnchorTime < 350))
+        return false;
+
+    float moved = ::Get2DDistance(m_vStuckAnchor, m_pMyEnt->o);
+    float min_move = (m_pMyEnt->crouching || UnderWater(m_pMyEnt->o)) ? 1.1f : 2.2f;
+
+    m_vStuckAnchor = m_pMyEnt->o;
+    m_iStuckAnchorTime = lastmillis;
+
+    if (!macro_circle && moved >= min_move)
+    {
+        m_iStuckLevel = 0;
+        return false;
+    }
+
+    if (macro_circle && m_iStuckLevel < 2)
+        m_iStuckLevel = 2;
+    else
+        m_iStuckLevel++;
+    m_iTotalUnsticks++;
+
+    auto find_best_escape_yaw = [&](int steps) -> float
+    {
+        float best_yaw = WrapYZAngle(m_pMyEnt->yaw + 180.0f);
+        float best_score = -9999.0f;
+        for (int s = 0; s < steps; s++)
+        {
+            float ay = WrapYZAngle(m_pMyEnt->yaw + (360.0f * float(s)) / float(steps));
+            vec d = bot_yaw_dir(ay);
+            vec p1 = m_pMyEnt->o, p2 = m_pMyEnt->o, farp = m_pMyEnt->o;
+            p1.x += d.x * 1.8f; p1.y += d.y * 1.8f;
+            p2.x += d.x * 3.5f; p2.y += d.y * 3.5f;
+            farp.x += d.x * 20.0f; farp.y += d.y * 20.0f;
+
+            float score = 0.0f;
+            if (bot_probe_clear(m_pMyEnt, p1, true)) score += 30.0f;
+            else if (bot_probe_clear(m_pMyEnt, p1, false)) score += 12.0f;
+            else score -= 40.0f;
+
+            if (bot_probe_clear(m_pMyEnt, p2, true)) score += 25.0f;
+
+            traceresult_s tr;
+            TraceLine(m_pMyEnt->o, farp, m_pMyEnt, true, &tr, false, true);
+            score += GetDistance(m_pMyEnt->o, tr.end);
+
+            // Slight preference for escaping backwards/sideways over re-ramming straight ahead
+            if (fabsf(ShortestAngleDiff(ay, m_pMyEnt->yaw)) < 25.0f) score -= 18.0f;
+
+            if (score > best_score)
+            {
+                best_score = score;
+                best_yaw = ay;
+            }
+        }
+        return best_yaw;
+    };
+
+    if (m_iStuckLevel == 1)
+    {
+        if (m_eCurrentBotState == STATE_ENEMY)
+        {
+            m_iCombatNavTime = 0;
+            const int dirs[5] = { LEFT, RIGHT, BACKWARD | LEFT, BACKWARD | RIGHT, BACKWARD };
+            const float rel_yaws[5] = { -90.0f, 90.0f, -135.0f, 135.0f, 180.0f };
+            for (int k = 0; k < 5; k++)
+            {
+                vec d = bot_yaw_dir(m_pMyEnt->yaw + rel_yaws[k]);
+                vec p = m_pMyEnt->o;
+                p.x += d.x * 2.0f; p.y += d.y * 2.0f;
+                if (bot_probe_clear(m_pMyEnt, p, true))
+                {
+                    m_iMoveDir = dirs[k];
+                    m_iCombatNavTime = lastmillis + 420;
+                    SetMoveDir(dirs[k], false);
+                    return true;
+                }
+            }
+        }
+
+        // Try jump-over first if obstacle looks low
+        vec fwd = bot_yaw_dir(m_pMyEnt->yaw);
+        vec jump_p = m_pMyEnt->o, head_p = m_pMyEnt->o;
+        head_p.z += 2.6f;
+        jump_p.x += fwd.x * 1.6f; jump_p.y += fwd.y * 1.6f; jump_p.z += 2.6f;
+        if (m_pMyEnt->onfloor && bot_probe_clear(m_pMyEnt, head_p, false) && bot_probe_clear(m_pMyEnt, jump_p, false))
+        {
+            m_pMyEnt->jumpnext = true;
+        }
+
+        const int dirs[5] = { LEFT, RIGHT, BACKWARD | LEFT, BACKWARD | RIGHT, BACKWARD };
+        const float rel_yaws[5] = { -90.0f, 90.0f, -135.0f, 135.0f, 180.0f };
+        int chosen = BACKWARD;
+        float best_score = -1e6f;
+        for (int k = 0; k < 5; k++)
+        {
+            vec d = bot_yaw_dir(m_pMyEnt->yaw + rel_yaws[k]);
+            vec p1 = m_pMyEnt->o, p2 = m_pMyEnt->o;
+            p1.x += d.x * 1.8f; p1.y += d.y * 1.8f;
+            p2.x += d.x * 3.2f; p2.y += d.y * 3.2f;
+            float sc = (bot_probe_clear(m_pMyEnt, p1, true) ? 20.0f : -20.0f)
+                     + (bot_probe_clear(m_pMyEnt, p2, true) ? 15.0f : 0.0f);
+            if (sc > best_score) { best_score = sc; chosen = dirs[k]; }
+        }
+        m_iUnstickDir = chosen;
+        m_fUnstickYaw = m_pMyEnt->yaw;
+        m_iUnstickUntil = lastmillis + 320;
+        SetMoveDir(chosen, false);
+        return true;
+    }
+
+    // Stage 2 or Stage 3: abandon failing target/waypoint & pick clearest radial escape
+    if (m_pCurrentWaypoint) MarkFailedWaypoint(m_pCurrentWaypoint);
+    if (m_pTargetEnt && !InUnreachableList(m_pTargetEnt))
+        m_UnreachableEnts.AddNode(new unreachable_ent_s(m_pTargetEnt, lastmillis));
+    m_pTargetEnt = NULL;
+    m_vGoal = g_vecZero;
+    if (m_pHuntTarget)
+    {
+        m_pHuntTarget = NULL;
+        m_vHuntLocation = g_vecZero;
+        m_iHuntDelay = lastmillis + 2000;
+    }
+    ResetWaypointVars();
+
+    if (m_iStuckLevel == 2)
+    {
+        float bestYaw = find_best_escape_yaw(8);
+        m_fUnstickYaw = bestYaw;
+        m_pMyEnt->targetyaw = bestYaw;
+        m_pMyEnt->targetpitch = 0.0f;
+        float diff = fabsf(ShortestAngleDiff(bestYaw, m_pMyEnt->yaw));
+        m_iUnstickDir = (diff > 110.0f) ? BACKWARD : FORWARD;
+        if (diff > 45.0f && diff <= 110.0f)
+            m_pMyEnt->yaw = WrapYZAngle(m_pMyEnt->yaw + clamp(ShortestAngleDiff(bestYaw, m_pMyEnt->yaw), -45.0f, 45.0f));
+        m_iUnstickUntil = lastmillis + 480;
+        SetMoveDir(m_iUnstickDir, false);
+        return true;
+    }
+
+    // Stage 3: deeply wedged -> immediate turn to cleanest radial opening
+    float bestYaw = find_best_escape_yaw(12);
+    m_fUnstickYaw = bestYaw;
+    m_pMyEnt->yaw = m_pMyEnt->targetyaw = bestYaw;
+    m_pMyEnt->targetpitch = 0.0f;
+    m_iUnstickDir = FORWARD;
+    vec head_up = m_pMyEnt->o;
+    head_up.z += 2.6f;
+    if (m_pMyEnt->onfloor && bot_probe_clear(m_pMyEnt, head_up, false))
+        m_pMyEnt->jumpnext = true;
+    m_iUnstickUntil = lastmillis + 600;
+    m_iStuckLevel = 1;
+    SetMoveDir(m_iUnstickDir, false);
+    return true;
+}
+
+void CBot::OnDamage(playerent *attacker)
+{
+    if (!attacker || attacker == m_pMyEnt || isteam(m_pMyEnt->team, attacker->team)) return;
+    if (m_pMyEnt->state != CS_ALIVE || !BotManager.BotsShoot()) return;
+
+    if (!m_pMyEnt->enemy)
+    {
+        if (IsVisible(attacker))
+        {
+            m_pMyEnt->enemy = attacker;
+            m_iSawEnemyTime = lastmillis;
+            m_iShootDelay = lastmillis + int(RandomFloat(m_pBotSkill->flMinAttackDelay, m_pBotSkill->flMaxAttackDelay) * 700.0f);
+        }
+        else
+        {
+            m_pHuntTarget = attacker;
+            m_vHuntLocation = attacker->o;
+            m_fPrevHuntDist = 0.0f;
+            AimToVec(attacker->o);
+        }
+    }
 }
 // Code of CBot - End

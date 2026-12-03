@@ -1,6 +1,7 @@
 // menus.cpp: ingame menu system (also used for scores and serverlist)
 
 #include "cube.h"
+#include "modern_ui.h"
 
 hashtable<const char *, gmenu> menus;
 gmenu *curmenu = NULL, *lastmenu = NULL;
@@ -122,11 +123,40 @@ void menuselect(void *menu, int sel)
     }
 }
 
-void drawarrow(int dir, int x, int y, int size, float r = 1.0f, float g = 1.0f, float b = 1.0f)
+static void menu_fill_rect(float x1, float y1, float x2, float y2, float r, float g, float b, float a)
 {
-    glDisable(GL_BLEND);
     glDisable(GL_TEXTURE_2D);
-    glColor3f(r, g, b);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(r, g, b, a);
+    glBegin(GL_TRIANGLE_STRIP);
+    glVertex2f(x1, y1); glVertex2f(x2, y1);
+    glVertex2f(x1, y2); glVertex2f(x2, y2);
+    glEnd();
+    xtraverts += 4;
+    glEnable(GL_TEXTURE_2D);
+}
+
+static void menu_stroke_rect(float x1, float y1, float x2, float y2, float r, float g, float b, float a)
+{
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glLineWidth(1.0f);
+    glColor4f(r, g, b, a);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(x1, y1); glVertex2f(x2, y1);
+    glVertex2f(x2, y2); glVertex2f(x1, y2);
+    glEnd();
+    glEnable(GL_TEXTURE_2D);
+}
+
+void drawarrow(int dir, int x, int y, int size, float r = 0.886f, float g = 0.659f, float b = 0.212f)
+{
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(r, g, b, 0.92f);
 
     glBegin(GL_TRIANGLES);
     glVertex2f(x, dir ? y+size : y);
@@ -136,7 +166,6 @@ void drawarrow(int dir, int x, int y, int size, float r = 1.0f, float g = 1.0f, 
     xtraverts += 3;
 
     glEnable(GL_TEXTURE_2D);
-    glEnable(GL_BLEND);
 }
 
 #define MAXMENU 34
@@ -154,6 +183,7 @@ void rendermenu()
     if(curmenu != scoremenu) setscope(false);
     gmenu &m = *curmenu;
     m.refresh();
+    if(modern_ui_handles_curmenu()) return;
     m.render();
 }
 
@@ -165,8 +195,20 @@ void mitem::render(int x, int y, int w)
 
 void mitem::renderbg(int x, int y, int w, color *c)
 {
-    if(isselection()) blendbox(x-FONTH/4, y-FONTH/6, x+w+FONTH/4, y+FONTH+FONTH/6, false, -1, c);
-    else blendbox(x, y, x+w, y+FONTH, false, -1, c);
+    if(isselection())
+    {
+        float x0 = float(x - FONTH/4), y0 = float(y - FONTH/6), x1 = float(x + w + FONTH/4), y1 = float(y + FONTH + FONTH/6);
+        if(c && c != menuselbgcolor && c != menuseldescbgcolor)
+            menu_fill_rect(x0, y0, x1, y1, c->r, c->g, c->b, c->alpha);
+        else
+            menu_fill_rect(x0, y0, x1, y1, 0.133f, 0.165f, 0.145f, (c == menuseldescbgcolor) ? 0.58f : 0.90f);
+        if(c != menuseldescbgcolor)
+            menu_fill_rect(x0, y0, x0 + 4.0f, y1, 0.886f, 0.659f, 0.212f, 0.95f);
+    }
+    else if(c)
+    {
+        menu_fill_rect(float(x), float(y), float(x + w), float(y + FONTH), c->r, c->g, c->b, c->alpha);
+    }
 }
 
 int mitem::execaction(const char *arg1)
@@ -551,9 +593,19 @@ struct mitemslider : mitem
 
         if(!isradio)
         {
-            blendbox(x+w-menurighttabwidth, y+FONTH/3, x+w, y+FONTH*2/3, false, -1, &gray);
-            int offset = (int)(cval/((float)range)*menurighttabwidth);
-            blendbox(x+w-menurighttabwidth+offset-FONTH/6, y, x+w-menurighttabwidth+offset+FONTH/6, y+FONTH, false, -1, greyedout ? &gray : (sel ? &whitepulse : &white));
+            float sx0 = float(x + w - menurighttabwidth);
+            float sx1 = float(x + w);
+            float ty0 = float(y + FONTH * 2 / 5);
+            float ty1 = float(y + FONTH * 3 / 5);
+            float frac = range > 0 ? clamp(float(cval) / float(range), 0.0f, 1.0f) : 0.0f;
+            float offset = frac * float(menurighttabwidth);
+            menu_fill_rect(sx0, ty0, sx1, ty1, 0.114f, 0.141f, 0.125f, 0.92f);
+            menu_fill_rect(sx0, ty0, sx0 + offset, ty1, 0.886f, 0.659f, 0.212f, greyedout ? 0.45f : 0.92f);
+            menu_stroke_rect(sx0, ty0, sx1, ty1, 0.275f, 0.329f, 0.294f, 0.80f);
+            float tw_h = float(FONTH) / 6.0f;
+            if(greyedout) menu_fill_rect(sx0 + offset - tw_h, float(y + FONTH/8), sx0 + offset + tw_h, float(y + FONTH - FONTH/8), 0.45f, 0.48f, 0.46f, 0.9f);
+            else if(sel)  menu_fill_rect(sx0 + offset - tw_h, float(y + FONTH/8), sx0 + offset + tw_h, float(y + FONTH - FONTH/8), 0.933f, 0.949f, 0.925f, 0.72f + 0.28f * whitepulse.alpha);
+            else          menu_fill_rect(sx0 + offset - tw_h, float(y + FONTH/8), sx0 + offset + tw_h, float(y + FONTH - FONTH/8), 0.933f, 0.949f, 0.925f, 0.92f);
         }
     }
 
@@ -652,11 +704,15 @@ struct mitemkeyinput : mitem
     virtual void render(int x, int y, int w)
     {
         int tw = text_width(keyname ? keyname : " "), c = greyedout ? 128 : 255;
-        static color capturec(0.4f, 0, 0);
         if(isselection())
         {
-            blendbox(x+w-tw-FONTH, y-FONTH/6, x+w+FONTH, y+FONTH+FONTH/6, false, -1, capture ? &capturec : NULL);
-            blendbox(x, y-FONTH/6, x+w-tw-FONTH, y+FONTH+FONTH/6, false, -1, menuseldescbgcolor);
+            float y0 = float(y - FONTH/6), y1 = float(y + FONTH + FONTH/6);
+            menu_fill_rect(float(x), y0, float(x + w - tw - FONTH), y1, 0.114f, 0.141f, 0.125f, 0.72f);
+            if(capture)
+                menu_fill_rect(float(x + w - tw - FONTH), y0, float(x + w + FONTH), y1, 0.886f, 0.659f, 0.212f, 0.35f);
+            else
+                menu_fill_rect(float(x + w - tw - FONTH), y0, float(x + w + FONTH), y1, 0.133f, 0.165f, 0.145f, 0.90f);
+            menu_fill_rect(float(x), y0, float(x + 4), y1, 0.886f, 0.659f, 0.212f, 0.95f);
         }
         draw_text(text, x, y, c, c, c);
         draw_text(keyname, x+w-tw, y, c, c, c);
@@ -773,13 +829,15 @@ struct mitemcheckbox : mitem
         }
         draw_text(text, x, y, c, c, c);
         x -= offs;
-        blendbox(x+w-boxsize, y, x+w, y+boxsize, false, -1, &gray);
-        color *col = greyedout ? &gray : (sel ? &whitepulse : &white);
+        float bx0 = float(x + w - boxsize), by0 = float(y + FONTH/10);
+        float bx1 = float(x + w),           by1 = float(y + boxsize - FONTH/10);
+        menu_fill_rect(bx0, by0, bx1, by1, 0.114f, 0.141f, 0.125f, 0.95f);
+        menu_stroke_rect(bx0, by0, bx1, by1, sel ? 0.886f : 0.275f, sel ? 0.659f : 0.329f, sel ? 0.212f : 0.294f, 0.90f);
         if(checked)
         {
-            int x1 = x+w-boxsize-FONTH/6, x2 = x+w+FONTH/6, y1 = y-FONTH/6, y2 = y+boxsize+FONTH/6;
-            line(x1, y1, x2, y2, col);
-            line(x2, y1, x1, y2, col);
+            const float pad = float(boxsize) * 0.22f;
+            if(greyedout) menu_fill_rect(bx0 + pad, by0 + pad, bx1 - pad, by1 - pad, 0.45f, 0.48f, 0.46f, 0.85f);
+            else          menu_fill_rect(bx0 + pad, by0 + pad, bx1 - pad, by1 - pad, 0.886f, 0.659f, 0.212f, 0.96f);
         }
     }
 
@@ -1506,10 +1564,11 @@ void gmenu::render()
 
     if(header)
     {
-        draw_text(header, x, y);
+        draw_text(header, x, y, 154, 168, 159);
         y += step*2;
     }
-    draw_text(t, x, y);
+    draw_text(t, x, y, 226, 168, 54);
+    menu_fill_rect(float(x), float(y + FONTH + step/3), float(x + w), float(y + FONTH + step/3 + 2), 0.180f, 0.220f, 0.196f, 0.85f);
     y += step*2;
     loopj(cdisp)
     {
@@ -1523,7 +1582,7 @@ void gmenu::render()
         const char *usefoot = hasdesc && items.inrange(menusel) ? items[menusel]->getdesc() : footer;
         if(!hasdesc) text_bounds(footer, footwidth, maxfootheight, w);
         if(maxfootheight) footlen = min(MAXMENU / 4, (maxfootheight + step / 2) / step);
-        if(usefoot) draw_text(usefoot, x, y, 0xFF, 0xFF, 0xFF, 0xFF, -1, w);
+        if(usefoot) draw_text(usefoot, x, y, 154, 168, 159, 0xFF, -1, w);
     }
     if(previewtexture && *previewtexture) rendermenutexturepreview(previewtexture, w, previewtexturetitle);
     if(usefont) popfont(); // setfont("default");
@@ -1532,10 +1591,13 @@ void gmenu::render()
 
 void gmenu::renderbg(int x1, int y1, int x2, int y2, bool border)
 {
-    static Texture *tex = NULL;
-    if(!tex) tex = textureload("packages/misc/menu.jpg");
-    static color transparent(1, 1, 1, 0.75f);
-    blendbox(x1, y1, x2, y2, border, tex->id, allowinput ? NULL : &transparent);
+    const float a = allowinput ? 0.90f : 0.78f;
+    menu_fill_rect(float(x1), float(y1), float(x2), float(y2), 0.055f, 0.075f, 0.067f, a);
+    if(border)
+    {
+        menu_stroke_rect(float(x1), float(y1), float(x2), float(y2), 0.275f, 0.329f, 0.294f, 0.82f);
+        menu_fill_rect(float(x1), float(y1), float(x1 + 5), float(y2), 0.886f, 0.659f, 0.212f, 0.92f);
+    }
 }
 
 // apply changes menu
@@ -1575,4 +1637,121 @@ void refreshapplymenu(void *menu, bool init)
     m->items.add(new mitemtext(m, newstring("Yes"), newstring("resetgl"), NULL, NULL));
     m->items.add(new mitemtext(m, newstring("No"), newstring("echo [..restart AssaultCube to apply the new settings]"), NULL, NULL));
     if(init) m->menusel = m->items.length()-2; // select OK
+}
+
+bool modern_gmenu_inspect_item(mitem *it, ModernMenuItemInfo &out)
+{
+    if(!it) return false;
+    out = ModernMenuItemInfo{};
+    out.type = it->mitemtype;
+    out.text = it->gettext();
+    out.desc = it->getdesc();
+    out.has_action = (it->getaction() && it->getaction()[0] != '\0');
+    out.greyedout = it->greyedout;
+    switch(it->mitemtype)
+    {
+        case mitem::TYPE_CHECKBOX:
+        {
+            const mitemcheckbox *cb = static_cast<const mitemcheckbox *>(it);
+            out.checked = cb->checked;
+            break;
+        }
+        case mitem::TYPE_SLIDER:
+        {
+            const mitemslider *sl = static_cast<const mitemslider *>(it);
+            out.slider_min = sl->min_;
+            out.slider_max = sl->max_;
+            out.slider_step = max(1, sl->step);
+            out.slider_val = sl->value;
+            out.value_str = sl->curval;
+            out.is_radio = sl->isradio;
+            break;
+        }
+        case mitem::TYPE_TEXTINPUT:
+        {
+            const mitemtextinput *ti = static_cast<const mitemtextinput *>(it);
+            out.value_str = ti->input.buf;
+            out.input_max = ti->input.max;
+            out.hide_input = ti->hideinput;
+            break;
+        }
+        case mitem::TYPE_KEYINPUT:
+        {
+            const mitemkeyinput *ki = static_cast<const mitemkeyinput *>(it);
+            out.text = ki->text;
+            out.value_str = ki->keyname ? ki->keyname : "?";
+            out.key_capturing = ki->capture;
+            out.has_action = true;
+            break;
+        }
+        default:
+            break;
+    }
+    return true;
+}
+
+void modern_gmenu_activate_item(gmenu *m, int idx)
+{
+    if(!m || !m->items.inrange(idx)) return;
+    mitem *it = m->items[idx];
+    if(!it || it->greyedout) return;
+    menuselect(m, idx);
+    if(it->select() != -1) audiomgr.playsound(S_MENUENTER, SP_HIGHEST);
+}
+
+void modern_gmenu_set_slider(gmenu *m, int idx, int new_val)
+{
+    if(!m || !m->items.inrange(idx)) return;
+    mitem *it = m->items[idx];
+    if(!it || it->greyedout || it->mitemtype != mitem::TYPE_SLIDER) return;
+    mitemslider *sl = static_cast<mitemslider *>(it);
+    int clamped = clamp(new_val, sl->min_, sl->max_);
+    if(clamped == sl->value) return;
+    menuselect(m, idx);
+    sl->value = clamped;
+    sl->displaycurvalue();
+    if(sl->action)
+    {
+        string v;
+        itoa(v, sl->value);
+        sl->execaction(v);
+    }
+}
+
+void modern_gmenu_set_text(gmenu *m, int idx, const char *new_text)
+{
+    if(!m || !m->items.inrange(idx) || !new_text) return;
+    mitem *it = m->items[idx];
+    if(!it || it->greyedout || it->mitemtype != mitem::TYPE_TEXTINPUT) return;
+    mitemtextinput *ti = static_cast<mitemtextinput *>(it);
+    copystring(ti->input.buf, new_text, min((int)sizeof(ti->input.buf), ti->input.max + 1));
+    ti->input.pos = -1;
+    ti->modified = true;
+    if(ti->action && m->items.find(ti) != m->items.length() - 1)
+    {
+        ti->modified = false;
+        ti->execaction(ti->input.buf);
+    }
+}
+
+bool modern_gmenu_has_back()
+{
+    return !menustack.empty();
+}
+
+void modern_gmenu_go_back()
+{
+    if(menustack.empty())
+    {
+        closemenu(nullptr);
+        return;
+    }
+    menuset(menustack.pop(), false);
+}
+
+bool modern_gmenu_key_capturing()
+{
+    if(!curmenu || !curmenu->items.inrange(curmenu->menusel)) return false;
+    mitem *m = curmenu->items[curmenu->menusel];
+    return m && m->mitemtype == mitem::TYPE_KEYINPUT && static_cast<mitemkeyinput *>(m)->capture;
 }

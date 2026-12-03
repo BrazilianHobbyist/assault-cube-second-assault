@@ -2,6 +2,9 @@
 
 #include "cube.h"
 #include "bot/bot.h"
+#include "gunplay.h"
+#include "weapon_variants.h"
+#include "modern_ui.h"
 
 int nextmode = 0;   // nextmode becomes gamemode after next map load
 VAR(gamemode, 1, 0, 0);
@@ -25,6 +28,7 @@ playerent *player1 = newplayerent();          // our client
 vector<playerent *> players;                  // other clients
 
 int lastmillis = 0, totalmillis = 0, skipmillis = 0;
+double lastmillis_f = 0.0, totalmillis_f = 0.0;
 int lasthit = 0;
 int curtime = 0;
 string clientmap = "";
@@ -433,12 +437,13 @@ void deathstate(playerent *pl)
     pl->spectatemode = SM_DEATHCAM;
     pl->lastdeath = pl->lastpain = lastmillis;
     pl->move = pl->strafe = 0;
-    pl->pitch = pl->roll = pl->movroll = pl->effroll = 0;
+    pl->pitch = pl->movroll = 0;
     pl->attacking = false;
-    pl->weaponsel->onownerdies();
+    if(pl->weaponsel) pl->weaponsel->onownerdies();
 
     if(pl==player1)
     {
+        pl->roll = pl->effroll = 0;
         if(showscoresondeath) showscores(true);
         setscope(false);
         if(editmode) toggleedit(true);
@@ -446,7 +451,17 @@ void deathstate(playerent *pl)
         else if(team_isspect(pl->team)) spectatemode(SM_FOLLOW1ST);
         if(pl->spectatemode == SM_DEATHCAM) addmsg(SV_SPECTCN, "ri", (player1->followplayercn = FPCN_DEATHCAM));
     }
-    else pl->resetinterp();
+    else
+    {
+        // Pseudo-ragdoll momentum: preserve capped fatal knockback velocity & directional fall roll
+        float spd = pl->vel.magnitudexy();
+        if(spd > 1.85f) { pl->vel.x *= 1.85f / spd; pl->vel.y *= 1.85f / spd; }
+        float side = (pl->vel.x * cosf(RAD * pl->yaw) + pl->vel.y * sinf(RAD * pl->yaw));
+        float sign = (fabsf(side) > 0.05f) ? (side > 0.0f ? 1.0f : -1.0f) : ((rnd(2) ? 1.0f : -1.0f));
+        pl->effroll = sign * (12.0f + float(rnd(15)));
+        pl->roll = 0;
+        pl->resetinterp();
+    }
 }
 
 void spawnstate(playerent *d)              // reset player state not persistent accross spawns
@@ -689,7 +704,20 @@ void updateworld(int curtime, int lastmillis)        // main game update loop
     showrespawntimer();
 
     // Added by Rick: let bots think
-    if(m_botmode) BotManager.Think();
+    if(m_botmode)
+    {
+        BotManager.Think();
+        // Pseudo-ragdoll corpse slide: let freshly killed bots skid along fatal hit momentum with floor friction
+        loopv(bots)
+        {
+            playerent *b = bots[i];
+            if(b && b->state == CS_DEAD && !b->nocorpse && lastmillis - b->lastdeath < 700 && b->vel.magnitudexy() > 0.06f)
+            {
+                b->move = b->strafe = 0;
+                moveplayer(b, 4, false);
+            }
+        }
+    }
 
     movelocalplayer();
     c2sinfo(player1);   // do this last, to reduce the effective frame lag
@@ -910,7 +938,9 @@ void dodamage(int damage, playerent *pl, playerent *actor, int gun, bool gib, bo
 
     if(actor==h && pl!=actor)
     {
-        if( (hitsound == 1 || (hitsound && h != player1) ) && lasthit != lastmillis) audiomgr.playsound(S_HITSOUND, SP_HIGHEST);
+        extern int hitmarkersound;
+        bool play_hit = (hitsound == 1 || (hitsound && h != player1) || (h == player1 && hitmarkersound && gunplay_is_enabled()));
+        if(play_hit && lasthit != lastmillis) audiomgr.playsound(S_HITSOUND, SP_HIGHEST);
         lasthit = lastmillis;
     }
 
@@ -920,14 +950,35 @@ void dodamage(int damage, playerent *pl, playerent *actor, int gun, bool gib, bo
         audiomgr.playsound(S_PAIN1+rnd(5), pl);
     }
 
+    const bool had_armour = (pl->armour > 0);
     if(local) damage = pl->dodamage(damage, gun);
     else if(actor==player1) return;
 
+    if(local && had_armour && pl->armour <= 0 && (pl == player1 || actor == player1))
+    {
+        audiomgr_play_modern_armor_break();
+    }
+
+    if(pl->type == ENT_BOT && ((botent *)pl)->pBot && pl->health > 0 && actor && actor != pl)
+    {
+        ((botent *)pl)->pBot->OnDamage(actor);
+    }
+
+    if(actor == player1 && pl != actor && !isteam(pl->team, actor->team) && local && pl->health <= 0)
+    {
+        gunplay_on_hit(gib, true, damage);
+    }
+
     if(pl == h)
     {
-        if(pl != actor) updatedmgindicator(pl, actor->o);
+        if(pl != actor)
+        {
+            updatedmgindicator(pl, actor->o);
+            if(pl == player1 && actor) modern_ui_push_damage(actor->o, damage, had_armour);
+        }
         damageblend(damage, pl);
         pl->damageroll(damage);
+        if(pl == player1) gunplay_on_damage(damage, actor ? actor->o : pl->o, pl->o, pl->yaw);
     }
 
     if(pl->health<=0) { if(local) dokill(pl, actor, gib, gun >= 0 ? gun : actor->weaponsel->type); }
@@ -970,11 +1021,22 @@ void dokill(playerent *pl, playerent *act, bool gib, int gun)
 
     if(gib)
     {
-        if(pl!=act && gun == GUN_SNIPER) audiomgr.playsound(S_HEADSHOT, SP_LOW);
+        if(act == player1 && pl != act && gun != GUN_KNIFE && (gun == GUN_SNIPER || (gunplay_headshots_enabled() && weapon_variants_allowed()))) audiomgr.playsound(S_HEADSHOT, SP_HIGH);
         addgib(pl);
     }
 
+    if(pl != act && gunplay_is_enabled())
+    {
+        particle_splash(PART_BLOOD, gib ? 22 : 12, 650, pl->o);
+    }
+
+    modern_ui_push_kill(act, pl, gun, gib);
     deathstate(pl);
+    if(pl == player1 && gunplay_is_enabled())
+    {
+        pl->effroll = (rnd(2) ? 1.0f : -1.0f) * 26.0f;
+        pl->pitch = clamp(pl->pitch - 12.0f, -89.0f, 89.0f);
+    }
     pl->deaths++;
     audiomgr.playsound(rnd(2) ? S_DIE1 : S_DIE2, pl);
 }
@@ -1164,7 +1226,7 @@ void startmap(const char *name, bool reset, bool norespawn)   // called just aft
 
     sendmapidenttoserver = true;
     if(m_botmode) BotManager.BeginMap(name);
-    else kickallbots();
+    else { kickallbots(); WaypointClass.Init(); }
     showmipstats = false;
     clearbounceents();
     preparectf(!m_flags_);
@@ -1584,6 +1646,7 @@ void setnext(char *mode, char *map)
             case GMODE_BOTONESHOTONEKILL:
             case GMODE_BOTLSS:
             case GMODE_BOTPISTOLFRENZY:
+            case GMODE_BOTTEAMSURVIVOR:
             case GMODE_BOTTEAMONESHOTONKILL:
                 continue;
         }

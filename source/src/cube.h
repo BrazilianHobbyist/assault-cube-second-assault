@@ -46,6 +46,7 @@ extern int unsavededits;
 extern vector<entity> ents;             // map entities
 extern vec worldpos, camup, camright, camdir; // current target of the crosshair in the world
 extern int lastmillis, totalmillis, skipmillis; // last time
+extern double lastmillis_f, totalmillis_f;        // sub-millisecond virtual clock
 extern int curtime;                     // current frame time
 extern int gamemode;
 extern int gamespeed;

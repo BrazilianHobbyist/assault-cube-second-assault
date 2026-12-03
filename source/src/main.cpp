@@ -1,16 +1,37 @@
 // main.cpp: initialisation & main loop
 
 #include "cube.h"
+#include "perf.h"
+#include "devui.h"
+#include "gunplay.h"
+#include "weapon_variants.h"
+#include "modern_ui.h"
+
+#ifdef WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+static HANDLE g_hires_timer = NULL;
+static bool g_hires_timer_inited = false;
+#endif
 
 void cleanup(char *msg)         // single program exit point;
 {
     if(clientlogfile) clientlogfile->fflush();
+    devui_shutdown();
     if(!msg)
     {
         cleanupclient();
         audiomgr.soundcleanup();
         cleanupserver();
     }
+#ifdef WIN32
+    if(g_hires_timer)
+    {
+        CloseHandle(g_hires_timer);
+        g_hires_timer = NULL;
+    }
+#endif
     SDL_ShowCursor(SDL_TRUE);
     SDL_SetRelativeMouseMode(SDL_FALSE);
     if(msg)
@@ -104,7 +125,10 @@ VARF(scr_h, SCR_MINH, -1, SCR_MAXH, initwarning("screen resolution"));
 VARF(depthbits, 0, 0, 32, initwarning("depth-buffer precision"));
 VARF(stencilbits, 0, 0, 32, initwarning("stencil-buffer precision"));
 VARF(fsaa, -1, -1, 16, initwarning("anti-aliasing"));
-VARF(vsync, -1, -1, 1, initwarning("vertical sync"));
+VARF(vsync, -1, -1, 1, {
+    if(glcontext && vsync >= 0) SDL_GL_SetSwapInterval(vsync);
+    else initwarning("vertical sync");
+});
 
 VAR(desktopw, 1, 0, 0); // resolution of desktop (assumed to be maximum resolution)
 VAR(desktoph, 1, 0, 0);
@@ -247,9 +271,9 @@ void writepngchunk(stream *f, const char *type, const void *data = NULL, uint le
     if(data) f->write(data, len);
 
     uint crc = crc32(0, Z_NULL, 0);
-    crc = ~crc32(crc, (const Bytef *)type, 4);
-    if(data) loopi(len) enet_crc32_inc(&crc, ((const uchar *)data)[i]);
-    f->putbig<uint>(~crc);
+    crc = crc32(crc, (const Bytef *)type, 4);
+    if(data) crc = crc32(crc, (const Bytef *)data, len);
+    f->putbig<uint>(crc);
 }
 
 int save_png(const char *filename, SDL_Surface *image)
@@ -328,7 +352,7 @@ int save_png(const char *filename, SDL_Surface *image)
     f->putbig<uint>(crc);
 
     writepngchunk(f, "tEXt", "\123o\165rc\145\0\101ss\141" "\165\154\164\103\165\142\145", 18);
-    writepngchunk(f, "tEXt", scores - 8, strlen(scores) + 8);
+    writepngchunk(f, "tEXt", scores - 8, (uint)(strlen(scores) + 8));
     writepngchunk(f, "IEND");
 
     delete f;
@@ -488,7 +512,8 @@ bool needsautoscreenshot = false;
 
 void updatescreensize()
 {
-    SDL_GetWindowSize(screen, &screenw, &screenh);
+    SDL_GL_GetDrawableSize(screen, &screenw, &screenh);
+    if(screenw < 1 || screenh < 1) SDL_GetWindowSize(screen, &screenw, &screenh);
     if(screenh < 1) screenh = 1;
     VIRTW = screenw * VIRTH / screenh;
     glViewport(0, 0, screenw, screenh);
@@ -589,7 +614,7 @@ void setupscreen(int &useddepthbits, int &usedfsaa)
     int winw = fullscreen && fullscreendesktop ? desktopw : scr_w;
     int winh = fullscreen && fullscreendesktop ? desktoph : scr_h;
 
-    int flags = SDL_WINDOW_RESIZABLE;
+    int flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
     if(fullscreen) flags |= fullscreendesktop ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_FULLSCREEN;
 
     static int configs[] =
@@ -637,7 +662,7 @@ void setupscreen(int &useddepthbits, int &usedfsaa)
             SDL_DestroyWindow(screen);
         }
     }
-    if(!screen) fatal("Unable to create OpenGL screen");
+    if(!screen || !glcontext) fatal("Unable to create OpenGL screen");
     else
     {
         if(depthbits && (config&1)==0) conoutf("%d bit z-buffer not supported - disabling", depthbits);
@@ -645,9 +670,15 @@ void setupscreen(int &useddepthbits, int &usedfsaa)
         if(fsaa>0 && (config&4)==0) conoutf("%dx anti-aliasing not supported - disabling", fsaa);
     }
 
-    if(vsync>=0) SDL_GL_SetSwapInterval(vsync);
+    if(!gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress))
+        fatal("Failed to initialize GLAD OpenGL loader");
 
+    int swap_ret = 0;
+    if(vsync>=0) swap_ret = SDL_GL_SetSwapInterval(vsync);
     updatescreensize();
+    SDL_DisplayMode curmode = {};
+    SDL_GetCurrentDisplayMode(0, &curmode);
+    clientlogf("video: %dx%d@%dHz vsync=%d swapRet=%d swapInterval=%d", screenw, screenh, curmode.refresh_rate, vsync, swap_ret, SDL_GL_GetSwapInterval());
 
     inputgrab(grabinput = fullscreen ? true : false);
 
@@ -673,12 +704,15 @@ void resetgl()
     cleanuptextures();
     cleanuptmus();
     cleanupgl();
+    devui_shutdown();
     uniformtexres = !hirestextures;
     c2skeepalive();
 
     int useddepthbits = 0, usedfsaa = 0;
     setupscreen(useddepthbits, usedfsaa);
+    gl_checkextensions();
     gl_init(screenw, screenh, useddepthbits, usedfsaa);
+    devui_init(screen, glcontext);
 
     extern void reloadfonts();
     extern Texture *startscreen;
@@ -707,6 +741,7 @@ void resetgl()
 COMMAND(resetgl, "");
 
 VARFP(maxfps, 0, 200, 1000, if(maxfps && maxfps < 25) maxfps = 25);
+VARP(minimizedfps, 0, 30, 120);
 
 void limitfps(int &millis, int curmillis)
 {
@@ -726,6 +761,57 @@ void limitfps(int &millis, int curmillis)
         {
             SDL_Delay(delay);
             millis += delay;
+        }
+    }
+}
+
+static void limitfps_precise(uint64_t prev_work_ticks, uint64_t &now_ticks, int target_fps)
+{
+    if(target_fps <= 0) return;
+    const uint64_t freq = perf_frequency();
+    const uint64_t target_ticks = prev_work_ticks + static_cast<uint64_t>(double(freq) / double(target_fps) + 0.5);
+    if(now_ticks >= target_ticks) return;
+
+#ifdef WIN32
+    if(!g_hires_timer_inited)
+    {
+        g_hires_timer_inited = true;
+        g_hires_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
+#endif
+
+    for(;;)
+    {
+        const uint64_t cur = perf_now_ticks();
+        if(cur >= target_ticks)
+        {
+            now_ticks = cur;
+            break;
+        }
+        const double remaining_us = perf_ticks_to_us(target_ticks - cur);
+#ifdef WIN32
+        if(g_hires_timer && remaining_us > 1000.0)
+        {
+            LARGE_INTEGER due;
+            // Relative 100ns intervals; wake ~600us early so final YieldProcessor spin hits exact deadline.
+            due.QuadPart = -static_cast<LONGLONG>((remaining_us - 600.0) * 10.0);
+            if(SetWaitableTimer(g_hires_timer, &due, 0, NULL, NULL, FALSE))
+            {
+                WaitForSingleObject(g_hires_timer, INFINITE);
+                continue;
+            }
+        }
+#endif
+        if(remaining_us > 2000.0)
+        {
+            const Uint32 sleep_ms = static_cast<Uint32>((remaining_us - 1500.0) / 1000.0);
+            if(sleep_ms > 0) SDL_Delay(sleep_ms);
+        }
+        else
+        {
+#ifdef WIN32
+            YieldProcessor();
+#endif
         }
     }
 }
@@ -848,14 +934,25 @@ void checkinput()
     SDL_Event event;
     Uint32 lasttype = 0, lastbut = 0;
     int tdx=0,tdy=0;
+    static bool s_last_modern_menu = false;
+    const bool modern_menu = modern_ui_menu_interactive();
+    if(modern_menu != s_last_modern_menu)
+    {
+        s_last_modern_menu = modern_menu;
+        if(modern_menu) inputgrab(grabinput = false, false);
+        else if(!devui_is_open() && shouldgrab) inputgrab(grabinput = true, true);
+    }
+
     int focused = 0;
     while(events.length() || SDL_PollEvent(&event))
     {
         if(events.length()) event = events.remove(0);
 
+        devui_process_event(&event);
+
         EVENTDEBUG(int thres = 1; defformatstring(eb)("EVENT %d", event.type));
 
-        if (focused && event.type != SDL_WINDOWEVENT) { if (grabinput != (focused > 0)) inputgrab(grabinput = focused > 0, shouldgrab); focused = 0; }
+        if (focused && event.type != SDL_WINDOWEVENT) { if (grabinput != (focused > 0)) inputgrab(grabinput = (focused > 0 && !devui_is_open() && !modern_ui_menu_interactive()), shouldgrab); focused = 0; }
 
         switch(event.type)
         {
@@ -864,8 +961,21 @@ void checkinput()
                 break;
 
             case SDL_KEYDOWN:
+                if(!event.key.repeat)
+                {
+                    bool typing = (getcurcommand(NULL) != NULL) || devui_wants_keyboard();
+                    bool mod_ctrl = (event.key.keysym.mod & KMOD_CTRL) != 0;
+                    if(event.key.keysym.sym == SDLK_F10 ||
+                       (event.key.keysym.sym == SDLK_p && (mod_ctrl || (!typing && !editmode))))
+                    {
+                        devui_toggle();
+                        break;
+                    }
+                }
+                if(!modern_gmenu_key_capturing() && (devui_is_open() || (modern_menu && event.key.keysym.sym != SDLK_ESCAPE)) && devui_wants_keyboard()) break;
                 if(bootstrapentropy > 0 && (--bootstrapentropy & 2)) mapscreenshot(NULL, false, -1, 1000.0f / (1000 + rnd(400)), 0, 0);
             case SDL_KEYUP:
+                if(!modern_gmenu_key_capturing() && (devui_is_open() || (modern_menu && event.key.keysym.sym != SDLK_ESCAPE)) && devui_wants_keyboard()) break;
                 EVENTDEBUG(thres = 2; concatstring(eb, event.type == SDL_KEYUP ? "(SDL_KEYUP)" : "(SDL_KEYDOWN)"));
                 entropy_add_byte(event.key.keysym.sym ^ totalmillis);
                 EVENTDEBUG(concatformatstring(eb, " sym %d (%Xh), scancode %d (%Xh), state %d, repeat %d", event.key.keysym.sym, event.key.keysym.sym, event.key.keysym.scancode, event.key.keysym.scancode, event.key.state, event.key.repeat));
@@ -874,6 +984,7 @@ void checkinput()
                 break;
 
             case SDL_TEXTINPUT:
+                if((devui_is_open() || modern_menu) && devui_wants_keyboard()) break;
                 EVENTDEBUG(thres = 2; concatformatstring(eb, "(SDL_TEXTINPUT) %s %d %d", escapestring(event.text.text), textinputmask, int(event.text.timestamp - textinputtime)));
                 if(textinputmask && int(event.text.timestamp - textinputtime) >= 5) // mute textinput for a few milliseconds, to avoid receiving the "t" that switched on the console
                 {
@@ -956,6 +1067,7 @@ void checkinput()
             }
 
             case SDL_MOUSEMOTION:
+                if(devui_is_open() || modern_ui_menu_interactive()) break;
                 EVENTDEBUG(thres = 2; concatformatstring(eb, "(SDL_MOUSEMOTION) x %d, y %d, dx %d, dy %d", event.motion.x, event.motion.y, event.motion.xrel, event.motion.yrel));
                 if(ignoremouse) { ignoremouse--; break; }
                 if(grabinput && !skipmousemotion(event))
@@ -963,6 +1075,7 @@ void checkinput()
                     int dx = event.motion.xrel, dy = event.motion.yrel;
                     entropy_add_byte(dx ^ (256 - dy));
                     checkmousemotion(dx, dy);
+                    gunplay_on_mouse_delta(dx, dy);
                     resetmousemotion();
                     tdx+=dx;tdy+=dy;
                 }
@@ -970,18 +1083,14 @@ void checkinput()
                 break;
 
             case SDL_MOUSEBUTTONDOWN:
+                if(devui_is_open() || modern_ui_menu_interactive()) break;
                 if(!grabinput) // click-to-grab
                 {
                     EVENTDEBUG(concatformatstring(eb, "(SDL_MOUSEBUTTONDOWN) button %d, state %d, clicks %d, x %d, y %d", event.button.button, event.button.state, event.button.clicks, event.button.x, event.button.y));
                     inputgrab(grabinput = true);
-                    #ifdef WIN32
+                    #if defined(WIN32) && !SDL_VERSION_ATLEAST(2, 0, 14)
                     if(!fullscreen)
                     {
-                        // If AC runs in windowed mode on Windows 10 and if you press WIN+D, then move mouse on desktop, press WIN+D again, click in the AC window,
-                        // the mouse cursor remains visible and the mouse is not contrained to the AC window anymore. It is as if SDL2 does not properly give focus
-                        // to the AC window and so our workaround is to explicitly trigger the focus by hiding and showing the window. This issue exists in
-                        // SDL 2.0.12 and is fixed in 2.0.14 however we currently can not use 2.0.14 because it has problems with handling of ALT+TAB hotkey behavior.
-                        // Please re-test and remove this workaround once a fixed version of SDL is available.
                         SDL_HideWindow(screen);
                         SDL_ShowWindow(screen);
                     }
@@ -990,6 +1099,7 @@ void checkinput()
                 }
 
             case SDL_MOUSEBUTTONUP:
+                if(devui_is_open() || modern_ui_menu_interactive()) break;
                 EVENTDEBUG(concatformatstring(eb, "(SDL_MOUSEBUTTON%s) button %d, state %d, clicks %d, x %d, y %d", event.type == SDL_MOUSEBUTTONUP ? "UP" : "DOWN", event.button.button, event.button.state, event.button.clicks, event.button.x, event.button.y));
                 if(lasttype==event.type && lastbut==event.button.button) break;
                 keypress(-(event.button.button > 3 ? (event.button.button + 4) : event.button.button), 0, event.button.state != SDL_RELEASED);
@@ -998,6 +1108,7 @@ void checkinput()
                 break;
 
             case SDL_MOUSEWHEEL:
+                if(devui_is_open() || modern_ui_menu_interactive()) break;
                 EVENTDEBUG(concatformatstring(eb, "(SDL_MOUSEWHEEL) x %d, y %d", event.wheel.x, event.wheel.y));
                 if(event.wheel.y)
                 {
@@ -1020,7 +1131,7 @@ void checkinput()
         entropy_add_byte(tdy + 5 * tdx);
         mousemove(tdx, tdy);
     }
-    if (focused) { if (grabinput != (focused > 0)) inputgrab(grabinput = focused > 0, shouldgrab); focused = 0; }
+    if (focused) { if (grabinput != (focused > 0)) inputgrab(grabinput = (focused > 0 && !devui_is_open() && !modern_ui_menu_interactive()), shouldgrab); focused = 0; }
 }
 
 VARF(gamespeed, 10, 100, 1000, if(multiplayer()) gamespeed = 100);
@@ -1028,9 +1139,18 @@ VARF(paused, 0, 0, 1, if(multiplayer()) paused = 0);
 
 bool inmainloop = false;
 static int clockrealbase = 0, clockvirtbase = 0;
-static void clockreset() { clockrealbase = SDL_GetTicks(); clockvirtbase = totalmillis; }
+static uint64_t clockrealbase_ticks = 0;
+static double clockvirtbase_f = 0.0;
+static void clockreset()
+{
+    clockrealbase = SDL_GetTicks();
+    clockvirtbase = totalmillis;
+    clockrealbase_ticks = perf_now_ticks();
+    clockvirtbase_f = totalmillis_f;
+}
 VARFP(clockerror, 990000, 1000000, 1010000, clockreset());
 VARFP(clockfix, 0, 0, 1, clockreset());
+VARFP(preciseclock, 0, 1, 1, clockreset());
 
 const char *rndmapname()
 {
@@ -1205,27 +1325,50 @@ void sanitychecks()
 
 #define DEFAULTPROFILEPATH "profile"
 
-int main(int argc, char **argv)
+static int client_main_impl(int argc, char **argv)
 {
     DEBUGCODE(sanitychecks());
     extern struct servercommandline scl;
     #ifdef WIN32
-    //atexit((void (__cdecl *)(void))_CrtDumpMemoryLeaks);
-    #ifndef _DEBUG
-    #ifndef __GNUC__
-    __try {
-    #endif
-    #endif
     // VS2017+ does not support %n in format strings by default due to security concerns.
     // However, currently we are making use of this functionality and therefore it is being enabled below.
     // In the future we should get rid of this. See also https://docs.microsoft.com/en-us/previous-versions/hf4y5e3w(v=vs.140)?redirectedfrom=MSDN
     _set_printf_count_output(1);
+
+    // Allow launching bin_win64\ac_client.exe directly from Explorer or shortcuts
+    if(GetFileAttributesA("packages\\misc\\notexture.jpg") == INVALID_FILE_ATTRIBUTES)
+    {
+        char probe[MAX_PATH];
+        DWORD len = GetModuleFileNameA(NULL, probe, MAX_PATH);
+        if(len > 0 && len < MAX_PATH)
+        {
+            for(int up = 0; up < 3; up++)
+            {
+                char *sep = strrchr(probe, '\\');
+                if(!sep) break;
+                *sep = '\0';
+                char test_file[MAX_PATH];
+                _snprintf(test_file, MAX_PATH, "%s\\packages\\misc\\notexture.jpg", probe);
+                test_file[MAX_PATH - 1] = '\0';
+                if(GetFileAttributesA(test_file) != INVALID_FILE_ATTRIBUTES)
+                {
+                    SetCurrentDirectoryA(probe);
+                    break;
+                }
+            }
+        }
+    }
     #endif
 
     bool dedicated = false;
     bool quitdirectly = false;
     char *initscript = NULL;
     char *initdemo = NULL;
+    int benchframes = 0;
+    int benchseconds = 0;
+    int benchbots = 0;
+    const char *benchout = NULL;
+    const char *benchtag = NULL;
 
     setlocale(LC_ALL, "POSIX");
     if(bootclientlog) cvecprintf(*bootclientlog, "######## start logging: %s\n", timestring(true));
@@ -1300,6 +1443,26 @@ int main(int argc, char **argv)
                     {
                         initdemo = &argv[i][11];
                     }
+                    else if(!strncmp(argv[i], "--benchframes=", 14))
+                    {
+                        benchframes = atoi(&argv[i][14]);
+                    }
+                    else if(!strncmp(argv[i], "--benchseconds=", 15))
+                    {
+                        benchseconds = atoi(&argv[i][15]);
+                    }
+                    else if(!strncmp(argv[i], "--benchout=", 11))
+                    {
+                        benchout = &argv[i][11];
+                    }
+                    else if(!strncmp(argv[i], "--benchtag=", 11))
+                    {
+                        benchtag = &argv[i][11];
+                    }
+                    else if(!strncmp(argv[i], "--benchbots=", 12))
+                    {
+                        benchbots = atoi(&argv[i][12]);
+                    }
                     else conoutf("\f3unknown commandline switch: %s", argv[i]);
                     break;
                 case 'd': dedicated = true; break;
@@ -1340,6 +1503,10 @@ int main(int argc, char **argv)
     int par = 0;
 #ifdef _DEBUG
     par = SDL_INIT_NOPARACHUTE;
+#endif
+#ifdef WIN32
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_MODE_WARP, "0");
 #endif
     if(SDL_Init(SDL_INIT_TIMER|SDL_INIT_VIDEO|par)<0) fatal("Unable to initialize SDL");
     SDL_version sdlver;
@@ -1385,6 +1552,7 @@ int main(int argc, char **argv)
     initlog("gl");
     gl_checkextensions();
     gl_init(screenw, screenh, useddepthbits, usedfsaa);
+    devui_init(screen, glcontext);
 
     notexture = noworldtexture = textureload("packages/misc/notexture.jpg");
     if(!notexture) fatal("could not find core textures (hint: run AssaultCube from the parent of the bin directory)");
@@ -1503,13 +1671,36 @@ int main(int argc, char **argv)
 
     localconnect();
 
+    const bool is_bench = (benchframes > 0 || benchseconds > 0);
+    if(is_bench && benchbots > 0)
+    {
+        defformatstring(bcmd)("afterdisconnect [ addOnLoadOnce [ kickallbots; addnbot %d \"\" good ]; mode 8; map %s 15 ]", benchbots, initmap);
+        addsleep(150, bcmd, true);
+    }
+
+    const int pre_init_maxfps = maxfps;
     if(initscript) execute(initscript);
+    if(is_bench)
+    {
+        closemenu(NULL);
+        if(maxfps == pre_init_maxfps) maxfps = 0;
+        if(!benchout || !benchout[0]) benchout = "logs/bench_report.json";
+    }
 
     initlog("mainloop");
 
     inputgrab(grabinput = true);
 
     inmainloop = true;
+    perf_init();
+    perf_reset();
+    uint64_t bench_start_ticks = 0;
+    uint64_t bench_recorded = 0;
+    if(totalmillis < 1) { totalmillis = 1; totalmillis_f = 1.0; }
+    if(lastmillis < 1) { lastmillis = 1; lastmillis_f = 1.0; }
+    clockreset();
+    uint64_t prev_work_ticks = perf_now_ticks();
+    uint64_t prev_frame_ticks = prev_work_ticks;
     static bool onceauthed = true;
 #ifdef _DEBUG
     int lastflush = 0;
@@ -1523,54 +1714,199 @@ int main(int argc, char **argv)
     {
         static int frames = 0;
         static float fps = 10.0f;
-        int millis = SDL_GetTicks() - clockrealbase;
-        if(clockfix) millis = int(millis*(double(clockerror)/1000000));
-        millis += clockvirtbase;
-        if(millis<totalmillis) millis = totalmillis;
-        limitfps(millis, totalmillis);
-        int elapsed = millis-totalmillis;
-        entropy_add_byte(elapsed);
-        if(multiplayer(NULL))
+        perf_begin_frame();
+        const uint64_t frame_start_ticks = perf_now_ticks();
+        int millis = 0;
+        int elapsed = 0;
+        double elapsed_f = 0.0;
+
+        if(preciseclock)
         {
-            if(ispaused) curtime = 0;
-            else curtime = elapsed;
+            uint64_t now_ticks = frame_start_ticks;
+            const int effective_maxfps = (minimized && minimizedfps > 0 && !is_bench)
+                ? (maxfps > 0 ? min(maxfps, minimizedfps) : minimizedfps)
+                : maxfps;
+            limitfps_precise(prev_work_ticks, now_ticks, effective_maxfps);
+            perf_add_stage_ticks(PERF_STAGE_PACE, now_ticks - frame_start_ticks);
+            prev_work_ticks = now_ticks;
+
+            double raw_ms = perf_ticks_to_us(now_ticks - clockrealbase_ticks) / 1000.0;
+            if(clockfix) raw_ms *= (double(clockerror) / 1000000.0);
+            double millis_f = raw_ms + clockvirtbase_f;
+            if(millis_f < totalmillis_f) millis_f = totalmillis_f;
+            elapsed_f = millis_f - totalmillis_f;
+            totalmillis_f = millis_f;
+            millis = int(millis_f);
+            elapsed = millis - totalmillis;
         }
         else
         {
-            static int timeerr = 0;
-            int scaledtime = elapsed*gamespeed + timeerr;
-            curtime = scaledtime/100;
-            timeerr = scaledtime%100;
-            if(!watchingdemo) skipmillis = 0;
-            if(skipmillis && watchingdemo)
+            millis = SDL_GetTicks() - clockrealbase;
+            if(clockfix) millis = int(millis*(double(clockerror)/1000000));
+            millis += clockvirtbase;
+            if(millis<totalmillis) millis = totalmillis;
+            limitfps(millis, totalmillis);
+            uint64_t after_pace = perf_now_ticks();
+            perf_add_stage_ticks(PERF_STAGE_PACE, after_pace - frame_start_ticks);
+            prev_work_ticks = after_pace;
+            elapsed = millis - totalmillis;
+            elapsed_f = double(elapsed);
+            totalmillis_f = double(millis);
+        }
+
+        entropy_add_byte(elapsed);
+        if(multiplayer(NULL))
+        {
+            if(ispaused)
             {
-                int skipmillisnow = skipmillis > 5000 ? skipmillis - 5000 : min(1000, skipmillis);
-                curtime += skipmillisnow;
-                skipmillis -= skipmillisnow;
+                curtime = 0;
             }
-            if(paused) curtime = 0;
+            else if(preciseclock)
+            {
+                lastmillis_f += elapsed_f;
+                curtime = int(lastmillis_f) - lastmillis;
+            }
+            else
+            {
+                curtime = elapsed;
+                lastmillis_f = double(lastmillis + curtime);
+            }
+        }
+        else
+        {
+            if(preciseclock)
+            {
+                double curtime_f = elapsed_f * (double(gamespeed) / 100.0);
+                if(!watchingdemo) skipmillis = 0;
+                if(skipmillis && watchingdemo)
+                {
+                    int skipmillisnow = skipmillis > 5000 ? skipmillis - 5000 : min(1000, skipmillis);
+                    curtime_f += double(skipmillisnow);
+                    skipmillis -= skipmillisnow;
+                }
+                if(paused) curtime_f = 0.0;
+                lastmillis_f += curtime_f;
+                curtime = int(lastmillis_f) - lastmillis;
+            }
+            else
+            {
+                static int timeerr = 0;
+                int scaledtime = elapsed*gamespeed + timeerr;
+                curtime = scaledtime/100;
+                timeerr = scaledtime%100;
+                if(!watchingdemo) skipmillis = 0;
+                if(skipmillis && watchingdemo)
+                {
+                    int skipmillisnow = skipmillis > 5000 ? skipmillis - 5000 : min(1000, skipmillis);
+                    curtime += skipmillisnow;
+                    skipmillis -= skipmillisnow;
+                }
+                if(paused) curtime = 0;
+                lastmillis_f = double(lastmillis + curtime);
+            }
         }
         lastmillis += curtime;
         totalmillis = millis;
 
-        checkinput();
+        {
+            ScopedPerfStage perf_input(PERF_STAGE_INPUT);
+            checkinput();
+        }
 
-        if(lastmillis) updateworld(curtime, lastmillis);
+        if(player1 && player1->weaponsel)
+        {
+            bool is_reloading = false;
+            float reload_prog = 0.0f;
+            int reltime = weapon_variant_reload(player1, player1->weaponsel->type);
+            if(player1->weaponsel->reloading && reltime > 0)
+            {
+                int dt_rel = lastmillis - player1->weaponsel->reloading;
+                if(dt_rel >= 0 && dt_rel < reltime)
+                {
+                    is_reloading = true;
+                    reload_prog = float(dt_rel) / float(reltime);
+                }
+            }
+            if(weapon_variants_allowed() && is_reloading)
+            {
+                bool restore_ammo = false;
+                if(gunplay_should_cancel_reload(player1->attacking, gunplay_want_ads(), gunplay_want_sprint(), player1->move > 0 && !player1->crouching, reload_prog, restore_ammo))
+                {
+                    if(restore_ammo)
+                    {
+                        int pm = 0, pa = 0;
+                        gunplay_get_pre_reload_ammo(pm, pa);
+                        player1->weaponsel->mag = pm;
+                        player1->weaponsel->ammo = pa;
+                    }
+                    player1->weaponsel->reloading = 0;
+                    player1->weaponsel->gunwait = 0;
+                    is_reloading = false;
+                    reload_prog = 0.0f;
+                }
+            }
+            gunplay_update_health_regen(elapsed_f / 1000.0,
+                                        player1->health,
+                                        player1->lastpain,
+                                        lastmillis,
+                                        player1->state == CS_ALIVE,
+                                        weapon_variants_allowed() && !m_osok && !ispaused && !intermission);
+            gunplay_update(elapsed_f / 1000.0,
+                           player1->weaponsel->type,
+                           player1->state == CS_ALIVE,
+                           editmode,
+                           player1->onfloor,
+                           player1->crouching || player1->trycrouch || gunplay_is_sliding(),
+                           player1->move,
+                           player1->strafe,
+                           player1->vel,
+                           player1->maxspeed,
+                           is_reloading,
+                           reload_prog,
+                           player1->weaponchanging != 0,
+                           player1->attacking);
+            if(player1->state == CS_ALIVE && !editmode && !ispaused && !intermission)
+            {
+                gunplay_apply_aim_recoil(elapsed_f / 1000.0, player1->pitch, player1->yaw);
+                fixcamerarange(player1);
+            }
+            if(gunplay_is_enabled() && player1->weaponsel->type == GUN_SNIPER)
+            {
+                ((sniperrifle *)player1->weaponsel)->setscope(gunplay_sniper_scoped());
+            }
+        }
+
+        if(lastmillis)
+        {
+            ScopedPerfStage perf_world(PERF_STAGE_WORLD);
+            updateworld(curtime, lastmillis);
+        }
 
         if(needsautoscreenshot) showscores(true);
 
         serverslice(0);
 
-        if(elapsed) fps = (1000.0f/elapsed+fps*10)/11; // avoid DIV-by-0
+        if(elapsed_f > 0.001) fps = float((1000.0 / elapsed_f + double(fps) * 10.0) / 11.0);
         frames++;
 
-        audiomgr.updateaudio();
-
-        computeraytable(camera1->o.x, camera1->o.y, dynfov());
-        if(frames>3 && !minimized)
         {
-            gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
-            if(frames>4) SDL_GL_SwapWindow(screen);
+            ScopedPerfStage perf_audio(PERF_STAGE_AUDIO);
+            audiomgr.updateaudio();
+        }
+
+        if(!minimized || needsautoscreenshot || is_bench) computeraytable(camera1->o.x, camera1->o.y, dynfov());
+        if(frames>3 && (!minimized || is_bench))
+        {
+            {
+                ScopedPerfStage perf_render(PERF_STAGE_RENDER);
+                gl_drawframe(screenw, screenh, fps<lowfps ? fps/lowfps : (fps>highfps ? fps/highfps : 1.0f), fps, elapsed);
+                if(devui_is_open() || modern_ui_needs_imgui_frame()) devui_render(screenw, screenh);
+            }
+            if(frames>4)
+            {
+                ScopedPerfStage perf_swap(PERF_STAGE_SWAP);
+                SDL_GL_SwapWindow(screen);
+            }
         }
 
         if(needsautoscreenshot)
@@ -1594,11 +1930,48 @@ int main(int argc, char **argv)
             onceauthed = false;
             afterauth();
         }
+
+        const uint64_t frame_end_ticks = perf_now_ticks();
+        perf_end_frame(frame_end_ticks - prev_frame_ticks);
+        prev_frame_ticks = frame_end_ticks;
+
+        if(is_bench)
+        {
+            const int warmup_frames = (benchbots > 0) ? 75 : 45;
+            if(frames == warmup_frames)
+            {
+                perf_reset();
+                bench_start_ticks = frame_end_ticks;
+                bench_recorded = 0;
+            }
+            else if(frames > warmup_frames)
+            {
+                bench_recorded++;
+                const double bench_elapsed_sec = perf_ticks_to_us(frame_end_ticks - bench_start_ticks) / 1000000.0;
+                const bool done_frames = (benchframes > 0 && bench_recorded >= static_cast<uint64_t>(benchframes));
+                const bool done_secs   = (benchseconds > 0 && bench_elapsed_sec >= double(benchseconds));
+                if(done_frames || done_secs)
+                {
+                    const char *tag = (benchtag && benchtag[0]) ? benchtag : (preciseclock ? "precise" : "legacy");
+                    const uint64_t win = min<uint64_t>(bench_recorded, 4096ULL);
+                    perf_log_report(tag, win);
+                    perf_export_report(benchout, tag, clientmap, screenw, screenh, win);
+                    break;
+                }
+            }
+        }
     }
 
     quit();
     return EXIT_SUCCESS;
+}
 
+int main(int argc, char **argv)
+{
+#if defined(WIN32) && !defined(_DEBUG) && !defined(__GNUC__)
+    __try {
+#endif
+    return client_main_impl(argc, argv);
 #if defined(WIN32) && !defined(_DEBUG) && !defined(__GNUC__)
     } __except(stackdumper(0, GetExceptionInformation()), EXCEPTION_CONTINUE_SEARCH) { return 0; }
 #endif

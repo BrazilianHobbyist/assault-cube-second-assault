@@ -15,11 +15,12 @@ void lsrand(unsigned long initial_seed);
 void AnglesToVectors(vec angles, vec &forward, vec &right, vec &up);
 float WrapXAngle(float angle);
 float WrapYZAngle(float angle);
+float ShortestAngleDiff(float target, float current);
 void TraceLine(vec from, vec to, dynent *pTracer, bool CheckPlayers, traceresult_s *tr,
-               bool SkipTags=false);
+               bool SkipTags=false, bool CheckClips=false);
 float GetDistance(vec v1, vec v2);
 float Get2DDistance(vec v1, vec v2);
-bool IsVisible(vec v1, vec v2, dynent *tracer = NULL, bool SkipTags=false);
+bool IsVisible(vec v1, vec v2, dynent *tracer = NULL, bool SkipTags=false, bool CheckClips=false);
 bool IsValidFile(const char *szFileName);
 bool FileIsOlder(const char *szFileName1, const char *szFileName2);
 vec PredictPos(vec pos, vec vel, float Time);

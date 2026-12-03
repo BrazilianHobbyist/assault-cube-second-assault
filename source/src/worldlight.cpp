@@ -353,6 +353,37 @@ void undodynlights()
     if(area) blockpaste(*area);
 }
 
+int worldlight_collect_active(float *out_pos_rad4, float *out_col_int4, int max_lights)
+{
+    if(!dynlight || !out_pos_rad4 || !out_col_int4 || max_lights <= 0) return 0;
+    int count = 0;
+    loopv(dlights)
+    {
+        if(count >= max_lights) break;
+        const dlight &d = dlights[i];
+        const float intensity = d.calcintensity();
+        if(intensity <= 0.01f) continue;
+
+        out_pos_rad4[count * 4 + 0] = d.o.x;
+        out_pos_rad4[count * 4 + 1] = d.o.y;
+        out_pos_rad4[count * 4 + 2] = d.o.z;
+        out_pos_rad4[count * 4 + 3] = max(float(d.reach), 1.5f);
+
+        // AC stores white lights as r=0,g=0,b=0 or explicit r,g,b; white fallback preserves neutral brightness
+        float lr = d.r / 255.0f;
+        float lg = d.g / 255.0f;
+        float lb = d.b / 255.0f;
+        if(d.r == 0 && d.g == 0 && d.b == 0) { lr = lg = lb = 1.0f; }
+
+        out_col_int4[count * 4 + 0] = lr;
+        out_col_int4[count * 4 + 1] = lg;
+        out_col_int4[count * 4 + 2] = lb;
+        out_col_int4[count * 4 + 3] = intensity;
+        count++;
+    }
+    return count;
+}
+
 // utility functions also used by editing code
 
 block *blockcopy(const block &s)

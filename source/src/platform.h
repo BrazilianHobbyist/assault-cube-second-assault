@@ -47,13 +47,7 @@
     #endif
 	#include <SDL_syswm.h>
 
-    #define GL_GLEXT_LEGACY
-    #define __glext_h__
-    #define NO_SDL_GLEXT
-    #include <SDL_opengl.h>
-    #undef __glext_h__
-
-    #include "GL/glext.h"
+    #include <glad/glad.h>
 
     #ifdef __APPLE__
         #include "OpenAL/al.h"

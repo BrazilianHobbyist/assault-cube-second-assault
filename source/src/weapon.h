@@ -58,6 +58,8 @@ struct grenades : weapon
     const int throwwait;
     int throwmillis;
     int cookingmillis;
+    int cookstartmillis;
+    int redrawuntil;
     int state;
 
     grenades(playerent *owner);
@@ -122,6 +124,7 @@ struct sniperrifle : gun
 struct carbine : gun
 {
     carbine(playerent *owner);
+    void attackfx(const vec &from, const vec &to, int millis);
     bool selectable();
 };
 
@@ -155,6 +158,7 @@ struct akimbo : gun
     akimbo(playerent *owner);
 
     int akimboside;
+    int lastside;
     int akimbomillis;
     int akimbolastaction[2];
 

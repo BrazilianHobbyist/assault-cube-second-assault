@@ -200,7 +200,7 @@ void renderscore(playerent *d)
 {
     const char *status = "";
     string lagping;
-    static color localplayerc(0.2f, 0.2f, 0.2f, 0.2f);
+    static color localplayerc(0.886f, 0.659f, 0.212f, 0.22f);
     if(d->clientrole==CR_ADMIN) status = d->state!=CS_ALIVE ? "\f7" : "\f3";
     else if(d->state!=CS_ALIVE) status = "\f4";
     if (team_isspect(d->team)) copystring(lagping, "SPECT");
@@ -253,7 +253,7 @@ void renderteamscore(teamscore *t)
     int n = t->teammembers.length();
     line.addcol(sc_name, "(%d %s)", n, n == 1 ? "player" : "players");
 
-    static color teamcolors[2] = { color(1.0f, 0, 0, 0.2f), color(0, 0, 1.0f, 0.2f) };
+    static color teamcolors[2] = { color(0.878f, 0.353f, 0.306f, 0.24f), color(0.357f, 0.604f, 0.820f, 0.24f) };
     line.bgcolor = &teamcolors[team_base(t->team)];
     loopv(t->teammembers) renderscore(t->teammembers[i]);
 }
@@ -267,13 +267,13 @@ void reorderscorecolumns()
     extern void *scoremenu;
     sline sscore;
 
-    if(m_flags_) sscore.addcol(sc_flags, "flags");
-    sscore.addcol(sc_frags, "frags");
-    sscore.addcol(sc_deaths, "deaths");
-    sscore.addcol(sc_ratio, "ratio");
-    if(multiplayer(NULL) || watchingdemo) sscore.addcol(sc_lag, "pj/ping");
-    sscore.addcol(sc_clientnum, "cn");
-    sscore.addcol(sc_name, "name");
+    if(m_flags_) sscore.addcol(sc_flags, "\f4flags");
+    sscore.addcol(sc_frags, "\f4frags");
+    sscore.addcol(sc_deaths, "\f4deaths");
+    sscore.addcol(sc_ratio, "\f4ratio");
+    if(multiplayer(NULL) || watchingdemo) sscore.addcol(sc_lag, "\f4pj/ping");
+    sscore.addcol(sc_clientnum, "\f4cn");
+    sscore.addcol(sc_name, "\f4name");
     copystring(scoreboardtitle, sscore.getcols());
     menutitlemanual(scoremenu, scoreboardtitle);
 }
@@ -437,6 +437,7 @@ const char *asciiscores(bool destjpg)
     scores.sort(scorecmp);
 
     copystring(buf, "Comment", MAXJPGCOM);              // include PNG keyword and skip it (which looks like a hack because it is one)
+    buf[8] = '\0';
     char *t = buf + 8, *e = buf + MAXJPGCOM;
     if(destjpg)
     {

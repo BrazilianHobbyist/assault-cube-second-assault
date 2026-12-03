@@ -166,42 +166,105 @@ float WrapYZAngle(float angle)
      return angle;
 }
 
+float ShortestAngleDiff(float target, float current)
+{
+     float diff = WrapYZAngle(target) - WrapYZAngle(current);
+     if(diff > 180.0f) diff -= 360.0f;
+     else if(diff < -180.0f) diff += 360.0f;
+     return diff;
+}
+
+static inline bool bot_intersectbox(const vec &o, const vec &rad, const vec &from, const vec &to, vec *end)
+{
+     if(rad.x <= 0.0f || rad.y <= 0.0f || rad.z <= 0.0f) return false;
+     vec dir(to);
+     dir.sub(from);
+     float tmin = 0.0f, tmax = 1.0f;
+     for(int axis = 0; axis < 3; axis++)
+     {
+          float p = (axis == 0) ? from.x : (axis == 1 ? from.y : from.z);
+          float d = (axis == 0) ? dir.x  : (axis == 1 ? dir.y  : dir.z);
+          float c = (axis == 0) ? o.x    : (axis == 1 ? o.y    : o.z);
+          float r = (axis == 0) ? rad.x  : (axis == 1 ? rad.y  : rad.z);
+          float bmin = c - r, bmax = c + r;
+          if(fabsf(d) < 1e-6f)
+          {
+               if(p < bmin || p > bmax) return false;
+          }
+          else
+          {
+               float inv = 1.0f / d;
+               float t1 = (bmin - p) * inv;
+               float t2 = (bmax - p) * inv;
+               if(t1 > t2) swap(t1, t2);
+               if(t1 > tmin) tmin = t1;
+               if(t2 < tmax) tmax = t2;
+               if(tmin > tmax) return false;
+          }
+     }
+     if(end) { *end = dir; end->mul(tmin); end->add(from); }
+     return true;
+}
+
 // Sees how far it can come from 'from' to 'to' and puts the end vector in 'end'
 // (1337 description :-)
 // UNDONE: Optimize this as much as possible
 void TraceLine(vec from, vec to, dynent *pTracer, bool CheckPlayers, traceresult_s *tr,
-               bool SkipTags)
+               bool SkipTags, bool CheckClips)
 {
      tr->end = from;
      tr->collided = false;
 
-     static float flNearestDist, flDist;
-     static vec v;
-     static bool solid;
-
-     flNearestDist = 9999.0f;
-
      if(OUTBORD((int)from.x, (int)from.y)) return;
 
-     // Check if the 'line' collides with entities like mapmodels
+     float flNearestDist = 9999.0f;
+     vec hit = to;
+
+     // Check if the 'line' collides with mapmodels or clip entities
      loopv(ents)
      {
           entity &e = ents[i];
-          if(e.type!=MAPMODEL) continue; // Only check map models for now
-
-          mapmodelinfo *mmi = getmminfo(e.attr2);
-          if(!mmi || !mmi->h) continue;
-
-          float lo = (float)(S(e.x, e.y)->floor + mmi->zoff + e.attr3);
-          float hi = lo + mmi->h;
-          float z = (fabs(from.z-lo) < fabs(from.z-hi)) ? lo : hi;
-          makevec(&v, e.x, e.y, z);
-          flDist = GetDistance(from, v);
-
-          if ((flDist < flNearestDist) && (intersect(&e, from, to, &tr->end)))
+          if(e.type == MAPMODEL)
           {
-               flNearestDist = GetDistance(from, tr->end);
-               tr->collided = true;
+               mapmodelinfo *mmi = getmminfo(e.attr2);
+               if(!mmi || !mmi->h) continue;
+
+               float lo = float(S(e.x, e.y)->floor + mmi->zoff + float(e.attr3) / ENTSCALE5);
+               if(bot_intersectbox(vec(e.x, e.y, lo + mmi->h * 0.5f),
+                                   vec(mmi->rad, mmi->rad, mmi->h * 0.5f), from, to, &hit))
+               {
+                    float hitdist = GetDistance(from, hit);
+                    if(hitdist < flNearestDist)
+                    {
+                         flNearestDist = hitdist;
+                         tr->end = hit;
+                         tr->collided = true;
+                    }
+               }
+          }
+          else if(CheckClips && (e.type == CLIP || e.type == PLCLIP))
+          {
+               float rx = float(e.attr2) / ENTSCALE5;
+               float ry = float(e.attr3) / ENTSCALE5;
+               float cz = float(S(e.x, e.y)->floor + float(e.attr1) / ENTSCALE10);
+               float ch = float(e.attr4) / ENTSCALE5;
+               if(ch <= 0.0f) continue;
+               if((e.attr7 & 3) == 3)
+               {
+                    float r = max(rx, ry) * SQRT2;
+                    rx = ry = r;
+               }
+               if(bot_intersectbox(vec(e.x, e.y, cz + ch * 0.5f),
+                                   vec(rx, ry, ch * 0.5f), from, to, &hit))
+               {
+                    float hitdist = GetDistance(from, hit);
+                    if(hitdist < flNearestDist)
+                    {
+                         flNearestDist = hitdist;
+                         tr->end = hit;
+                         tr->collided = true;
+                    }
+               }
           }
      }
 
@@ -213,12 +276,15 @@ void TraceLine(vec from, vec to, dynent *pTracer, bool CheckPlayers, traceresult
                playerent *d = bots[i];
                if(!d || (d==pTracer) || (d->state != CS_ALIVE)) continue; // Only check valid bots
 
-               flDist = GetDistance(from, d->o);
-
-               if ((flDist < flNearestDist) && (intersect(d, from, to, &tr->end)))
+               if(intersect(d, from, to, &hit))
                {
-                    flNearestDist = flDist;
-                    tr->collided = true;
+                    float flDist = GetDistance(from, hit);
+                    if(flDist < flNearestDist)
+                    {
+                         flNearestDist = flDist;
+                         tr->end = hit;
+                         tr->collided = true;
+                    }
                }
           }
 
@@ -226,12 +292,15 @@ void TraceLine(vec from, vec to, dynent *pTracer, bool CheckPlayers, traceresult
           playerent *d = player1; // Shortcut
           if (d && (d!=pTracer) && !BotManager.m_pBotToView && (d->state == CS_ALIVE))
           {
-               flDist = GetDistance(from, d->o);
-
-               if ((flDist < flNearestDist) && (intersect(d, from, to, &tr->end)))
+               if(intersect(d, from, to, &hit))
                {
-                    flNearestDist = flDist;
-                    tr->collided = true;
+                    float flDist = GetDistance(from, hit);
+                    if(flDist < flNearestDist)
+                    {
+                         flNearestDist = flDist;
+                         tr->end = hit;
+                         tr->collided = true;
+                    }
                }
           }
      }
@@ -240,6 +309,7 @@ void TraceLine(vec from, vec to, dynent *pTracer, bool CheckPlayers, traceresult
      float dx = to.x-from.x;
      float dy = to.y-from.y;
      int steps = (int)(sqrt(dx*dx+dy*dy)/0.9);
+     const int tagmask = CheckClips ? TAGANYCLIP : TAGCLIP;
      if(!steps) // If from and to are on the same cube...
      {
           if (GetDistance(from, to) < flNearestDist)
@@ -247,7 +317,7 @@ void TraceLine(vec from, vec to, dynent *pTracer, bool CheckPlayers, traceresult
                tr->end = to;
                sqr *s = S(int(from.x), int(from.y));
                float flr = GetCubeFloor(int(from.x), int(from.y));
-               solid = ((!SkipTags || !s->tag) && SOLID(s));
+               bool solid = (!SkipTags && (s->tag & tagmask)) || SOLID(s);
                if (solid || (to.z < flr) || (to.z > s->ceil))
                {
                     tr->collided = true;
@@ -268,7 +338,7 @@ void TraceLine(vec from, vec to, dynent *pTracer, bool CheckPlayers, traceresult
           if(OUTBORD((int)x, (int)y)) break;
           if (GetDistance(from, endcube) >= flNearestDist) break;
           sqr *s = S(int(x), int(y));
-          solid = ((!SkipTags || !s->tag) && SOLID(s));
+          bool solid = (!SkipTags && (s->tag & tagmask)) || SOLID(s);
           if(solid) break;
           float floor = s->floor;
           if(s->type==FHF) floor -= s->vdelta/4.0f;
@@ -318,10 +388,10 @@ float Get2DDistance(vec v1, vec v2)
      return v1.dist(v2);
 }
 
-bool IsVisible(vec v1, vec v2, dynent *tracer, bool SkipTags)
+bool IsVisible(vec v1, vec v2, dynent *tracer, bool SkipTags, bool CheckClips)
 {
      traceresult_s tr;
-     TraceLine(v1, v2, tracer, (tracer!=NULL), &tr, SkipTags);
+     TraceLine(v1, v2, tracer, (tracer!=NULL), &tr, SkipTags, CheckClips);
      return !tr.collided;
 }
 

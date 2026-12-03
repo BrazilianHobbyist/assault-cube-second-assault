@@ -4,6 +4,8 @@
 // very robust (uses discrete steps at fixed fps).
 
 #include "cube.h"
+#include "gunplay.h"
+#include "weapon_variants.h"
 
 float raycube(const vec &o, const vec &ray, vec &surface)
 {
@@ -283,8 +285,24 @@ bool collide(physent *d, bool spawn, float drop, float rise)
                 break;
             }
 
-            case FHF:       // FIXME: too simplistic collision with slopes, makes it feels like tiny stairs
-                floor -= (s->vdelta+S(x+1,y)->vdelta+S(x,y+1)->vdelta+S(x+1,y+1)->vdelta)/16.0f;
+            case FHF:
+                if(d == player1 && gunplay_is_cod_physics() && weapon_variants_allowed())
+                {
+                    // Smooth bilinear heightfield sampling instead of staircase cube averaging
+                    const float fx = clamp(d->o.x - float(x), 0.0f, 1.0f);
+                    const float fy = clamp(d->o.y - float(y), 0.0f, 1.0f);
+                    const float d00 = float(s->vdelta);
+                    const float d10 = float(S(x + 1, y)->vdelta);
+                    const float d01 = float(S(x, y + 1)->vdelta);
+                    const float d11 = float(S(x + 1, y + 1)->vdelta);
+                    const float v0 = d00 + (d10 - d00) * fx;
+                    const float v1 = d01 + (d11 - d01) * fx;
+                    floor -= (v0 + (v1 - v0) * fy) * 0.25f;
+                }
+                else
+                {
+                    floor -= (s->vdelta+S(x+1,y)->vdelta+S(x,y+1)->vdelta+S(x+1,y+1)->vdelta)/16.0f;
+                }
                 break;
 
             case CHF:
@@ -350,6 +368,144 @@ bool collide(physent *d, bool spawn, float drop, float rise)
     return false;
 }
 
+bool bot_probe_clear(physent *d, const vec &probe_pos, bool check_players)
+{
+    if(!d || OUTBORD(int(probe_pos.x), int(probe_pos.y))) return false;
+
+    const int saved_cs = cornersurface;
+    physent *saved_hp = hitplayer;
+
+    physent tmp = *d;
+    tmp.o = probe_pos;
+    tmp.vel = vec(probe_pos.x - d->o.x, probe_pos.y - d->o.y, 0.0f);
+
+    const float fx1 = tmp.o.x - tmp.radius;
+    const float fy1 = tmp.o.y - tmp.radius;
+    const float fx2 = tmp.o.x + tmp.radius;
+    const float fy2 = tmp.o.y + tmp.radius;
+    const int x1 = int(fx1);
+    const int y1 = int(fy1);
+    const int x2 = int(fx2);
+    const int y2 = int(fy2);
+    float hi = 127.0f, lo = -128.0f;
+    const float eyeheight = tmp.eyeheight;
+    const float playerheight = eyeheight + tmp.aboveeye;
+    float z1 = tmp.o.z - eyeheight, z2 = z1 + playerheight;
+    if(tmp.type != ENT_BOUNCE) z1 += 1.26f;
+    const int applyclip = TAGANYCLIP;
+
+    for(int y = y1; y <= y2; y++) for(int x = x1; x <= x2; x++)
+    {
+        if(OUTBORD(x, y)) { cornersurface = saved_cs; hitplayer = saved_hp; return false; }
+        sqr *s = S(x, y);
+        bool tagclipped = (s->tag & applyclip) != 0;
+        float ceil = s->ceil;
+        float floor = s->floor;
+        switch(s->type)
+        {
+            case SOLID:
+                cornersurface = saved_cs;
+                hitplayer = saved_hp;
+                return false;
+
+            case CORNER:
+            {
+                sqr *ns, *h = NULL;
+                int bx, by, bs;
+                int q = cornertest(x, y, bx, by, bs, ns, h);
+                bool matter = false, match = false;
+                switch(q)
+                {
+                    case 0:
+                        match = x == x2 && y == y2;
+                        matter = fx2 - bx + fy2 - by >= bs;
+                        break;
+                    case 1:
+                        match = x == x2 && y == y1;
+                        matter = fx2 - bx >= fy1 - by;
+                        break;
+                    case 2:
+                        match = x == x1 && y == y1;
+                        matter = fx1 - bx + fy1 - by <= bs;
+                        break;
+                    case 3:
+                        match = x == x1 && y == y2;
+                        matter = fx1 - bx <= fy2 - by;
+                        break;
+                    default:
+                        cornersurface = saved_cs;
+                        hitplayer = saved_hp;
+                        return false;
+                }
+                sqr *n = h && !matter ? h : ns;
+                ceil = n->ceil;
+                floor = n->floor;
+                if(match && matter)
+                {
+                    if(!h || z1 < ns->floor || z2 > ns->ceil || tagclipped)
+                    {
+                        cornersurface = saved_cs;
+                        hitplayer = saved_hp;
+                        return false;
+                    }
+                }
+                if(h) tagclipped = false;
+                break;
+            }
+
+            case FHF:
+                floor -= (s->vdelta + S(x+1,y)->vdelta + S(x,y+1)->vdelta + S(x+1,y+1)->vdelta) / 16.0f;
+                break;
+
+            case CHF:
+                ceil += (s->vdelta + S(x+1,y)->vdelta + S(x,y+1)->vdelta + S(x+1,y+1)->vdelta) / 16.0f;
+                break;
+        }
+        if(tagclipped) { cornersurface = saved_cs; hitplayer = saved_hp; return false; }
+        if(ceil < hi) hi = ceil;
+        if(floor > lo) lo = floor;
+    }
+
+    if(hi - lo < playerheight) { cornersurface = saved_cs; hitplayer = saved_hp; return false; }
+
+    float headspace = 10.0f;
+    if(check_players)
+    {
+        loopv(players)
+        {
+            playerent *o = players[i];
+            if(!o || o == d) continue;
+            if(plcollide(&tmp, o, headspace, hi, lo))
+            {
+                cornersurface = saved_cs;
+                hitplayer = saved_hp;
+                return false;
+            }
+        }
+        if(d != player1 && plcollide(&tmp, player1, headspace, hi, lo))
+        {
+            cornersurface = saved_cs;
+            hitplayer = saved_hp;
+            return false;
+        }
+    }
+
+    headspace -= 0.01f;
+    if(mmcollide(&tmp, hi, lo))
+    {
+        cornersurface = saved_cs;
+        hitplayer = saved_hp;
+        return false;
+    }
+
+    cornersurface = saved_cs;
+    hitplayer = saved_hp;
+
+    if(tmp.o.z - eyeheight - lo < -1.26f) return false;
+    if(hi - (tmp.o.z + tmp.aboveeye) < -0.1f) return false;
+    return true;
+}
+
 VARFP(maxroll, 0, ROLLMOVDEF, ROLLMOVMAX, player1->maxroll = maxroll);
 VARFP(maxrolleffect, 0, ROLLEFFDEF, ROLLEFFMAX, player1->maxrolleffect = maxrolleffect);
 VARP(maxrollremote, 0, ROLLMOVDEF + ROLLEFFDEF, ROLLMOVMAX + ROLLEFFMAX);
@@ -394,6 +550,8 @@ void resizephysent(physent *pl, int moveres, int curtime, float min, float max)
 // local is false for multiplayer prediction
 
 FVARP(flyspeed, 1.0, 2.0, 5.0);
+
+static int last_jump_press_ms = -10000;
 
 void moveplayer(physent *pl, int moveres, bool local, int curtime)
 {
@@ -446,8 +604,14 @@ void moveplayer(physent *pl, int moveres, bool local, int curtime)
         float chspeed = (pl->onfloor || pl->onladder || !pl->crouchedinair) ? 0.4f : 1.0f;
 
         const bool crouching = pl->crouching || (pl->eyeheight < pl->maxeyeheight && pl->eyeheight > 1.1f);
-        const float speed = curtime/(water ? 2000.0f : 1000.0f)*pl->maxspeed*(crouching && pl->state != CS_EDITING ? chspeed : 1.0f)*(pl==player1 && isfly ? flyspeed : 1.0f);
-        const float friction = water ? 20.0f : (pl->onfloor || isfly ? 6.0f : (pl->onladder ? 1.5f : 30.0f));
+        const bool is_sliding = (pl == player1 && pl->state != CS_EDITING && !isfly && gunplay_is_sliding());
+        const bool cod_local = (pl == player1 && gunplay_is_cod_physics() && weapon_variants_allowed());
+        const float gp_speed = (pl == player1 && pl->state != CS_EDITING && !isfly) ? gunplay_speed_multiplier() : 1.0f;
+        const float base_speed = curtime/(water ? 2000.0f : 1000.0f)*pl->maxspeed*(crouching && pl->state != CS_EDITING ? chspeed : 1.0f)*(pl==player1 && isfly ? flyspeed : 1.0f);
+        const float speed = base_speed * gp_speed;
+        const float ground_fric = (pl == player1 && gunplay_is_cod_physics()) ? 4.2f : 6.0f;
+        const float air_fric = (pl == player1) ? (30.0f / gunplay_air_control_multiplier()) : 30.0f;
+        const float friction = water ? 20.0f : (pl->onfloor || isfly ? ground_fric : (pl->onladder ? 1.5f : air_fric));
         const float fpsfric = max(friction/curtime*20.0f, 1.0f);
 
         d.x = (float)(move*cosf(RAD*(pl->yaw-90)));
@@ -465,12 +629,37 @@ void moveplayer(physent *pl, int moveres, bool local, int curtime)
         d.y += (float)(pl->strafe*sinf(RAD*(pl->yaw-180)));
 
         float curfullspeed = d.magnitudexy();
+        if(pl == player1 && gunplay_is_cod_physics() && curfullspeed > 1.0f)
+        {
+            // Normalize diagonal movement vector in tactical physics mode so W+A/D does not exceed sprint/walk cap
+            d.x /= curfullspeed;
+            d.y /= curfullspeed;
+            curfullspeed = 1.0f;
+        }
 
-        pl->vel.mul(fpsfric-1.0f);   // slowly apply friction and direction to velocity, gives a smooth movement
-        pl->vel.add(d);
-        pl->vel.div(fpsfric);
-        d = pl->vel;
-        d.mul(speed);
+        if(is_sliding)
+        {
+            vec sv = gunplay_slide_velocity(pl->maxspeed);
+            d = vec(sv).mul(curtime / 1000.0f);
+            pl->vel.x = sv.x / max(pl->maxspeed, 1.0f);
+            pl->vel.y = sv.y / max(pl->maxspeed, 1.0f);
+        }
+        else
+        {
+            pl->vel.mul(fpsfric-1.0f);   // slowly apply friction and direction to velocity, gives a smooth movement
+            pl->vel.add(d);
+            pl->vel.div(fpsfric);
+            if(cod_local && !pl->onfloor && !water && !pl->onladder && pl->timeinair > 160 && pl->vel.z > 0.0f)
+            {
+                // Bleed lingering upward apex momentum so drops off high ledges feel grounded, not floaty
+                pl->vel.z *= expf(-9.0f * (float(curtime) * 0.001f));
+            }
+            d = pl->vel;
+            d.x *= speed;
+            d.y *= speed;
+            // Sprint speed never boosts upward jump lift
+            d.z *= (isfly || water) ? speed : base_speed;
+        }
 
         if(editfly)                // just apply velocity
         {
@@ -511,13 +700,18 @@ void moveplayer(physent *pl, int moveres, bool local, int curtime)
                 }
                 else
                 {
-                    if(pl->onfloor || water)
+                    const bool cod_local = (pl == player1 && gunplay_is_cod_physics() && weapon_variants_allowed());
+                    const bool coyote_ok = cod_local && !pl->onfloor && !water && pl->timeinair > 0 && pl->timeinair <= 85 && (!pl->lastjump || lastmillis - pl->lastjump > 260);
+                    const bool buffered_jump = cod_local && (pl->onfloor || water) && (lastmillis - last_jump_press_ms >= 0 && lastmillis - last_jump_press_ms <= 90) && !pl->crouching && (!pl->lastjump || lastmillis - pl->lastjump > 180);
+                    if(pl->onfloor || water || coyote_ok)
                     {
-                        if(pl->jumpnext)
+                        if(pl->jumpnext || buffered_jump)
                         {
                             pl->jumpd = true;
                             pl->jumpnext = false;
-                            bool doublejump = pl->lastjump && lastmillis - pl->lastjump < 250 && pl->strafe != 0 && pl->o.z - pl->eyeheight - pl->lastjumpheight > 0.2f;
+                            if(pl == player1) last_jump_press_ms = -10000;
+                            if(coyote_ok) pl->timeinair = 0; // Reset fall timer on coyote jump for clean arc
+                            bool doublejump = !(pl == player1 && gunplay_is_cod_physics()) && pl->lastjump && lastmillis - pl->lastjump < 250 && pl->strafe != 0 && pl->o.z - pl->eyeheight - pl->lastjumpheight > 0.2f;
                             pl->lastjumpheight = pl->o.z - pl->eyeheight;
                             pl->vel.z = 2.0f; // physics impulse upwards
                             if(doublejump && curfullspeed > 0.1f) // more velocity on double jump
@@ -530,8 +724,13 @@ void moveplayer(physent *pl, int moveres, bool local, int curtime)
                                 pl->vel.y /= 8.0f;
                             }
                             else if(pl==player1 || pl->type!=ENT_PLAYER) audiomgr.playsoundc(S_JUMP, pl);
+                            if(pl==player1) gunplay_on_jump();
                             pl->lastjump = lastmillis;
                         }
+                    }
+                    // Update air timer strictly from actual ground/water state (never freeze during coyote window!)
+                    if(pl->onfloor || water)
+                    {
                         pl->timeinair = 0;
                         pl->crouchedinair = false;
                     }
@@ -545,6 +744,9 @@ void moveplayer(physent *pl, int moveres, bool local, int curtime)
                     }
                 }
 
+                if(pl == player1 && timeinair > 100 && !pl->timeinair && pl->inwater == water && pl->state != CS_DEAD)
+                    gunplay_on_land(float(timeinair) * 0.002f);
+
                 if(timeinair > 200 && !pl->timeinair && pl->inwater == water)
                 {
                     int sound = timeinair > 800 ? S_HARDLAND : S_SOFTLAND;
@@ -557,6 +759,17 @@ void moveplayer(physent *pl, int moveres, bool local, int curtime)
 
             const float gravity = 20.0f;
             float dropf = (gravity-1)+pl->timeinair/15.0f;         // incorrect, but works fine
+            if(pl == player1 && gunplay_is_cod_physics() && weapon_variants_allowed() && !water && !pl->onladder)
+            {
+                // Accelerating falling curve: normal ~2.35-cube crate jump up to 200ms, weighty fall afterward
+                float t = float(pl->timeinair) * 0.001f;
+                if(t <= 0.20f) dropf = 20.0f + t * 105.0f;
+                else
+                {
+                    float tf = t - 0.20f;
+                    dropf = min(185.0f, 41.0f + tf * 145.0f + tf * tf * 160.0f);
+                }
+            }
             if(water) { dropf = 5; pl->timeinair = 0; }            // float slowly down in water
             if(pl->onladder) { dropf = 0; pl->timeinair = 0; }
 
@@ -568,6 +781,8 @@ void moveplayer(physent *pl, int moveres, bool local, int curtime)
 
     bool collided = false;
     vec oldorigin = pl->o;
+    const float prev_step_z = pl->o.z;
+    const bool was_onfloor = pl->onfloor;
 
     if(!editfly) loopi(moveres)                                // discrete steps collision detection & sliding
     {
@@ -704,6 +919,64 @@ void moveplayer(physent *pl, int moveres, bool local, int curtime)
     }
 
     pl->stuck = (oldorigin==pl->o);
+    if(pl == player1 && !editfly && !specfly && was_onfloor && pl->onfloor)
+    {
+        float dz_step = pl->o.z - prev_step_z;
+        if(fabsf(dz_step) > 0.14f && fabsf(dz_step) < 1.35f) gunplay_on_step_z(dz_step);
+    }
+    if(pl == player1 && !editfly && !specfly && gunplay_is_sliding())
+    {
+        gunplay_on_slide_slope(pl->o.z - oldorigin.z);
+    }
+    if(pl == player1 && !editfly && !specfly && pl->state == CS_ALIVE && collided &&
+       pl->move > 0 && !pl->crouching && !pl->onladder && gunplay_autovault_enabled() &&
+       ((!pl->onfloor && pl->timeinair < 340 && pl->vel.z >= -0.15f) || (pl->jumpd && lastmillis - pl->lastjump < 350)))
+    {
+        static int last_vault_ms = 0;
+        if(lastmillis - last_vault_ms > 550)
+        {
+            const float fdx = cosf(RAD * (pl->yaw - 90.0f));
+            const float fdy = sinf(RAD * (pl->yaw - 90.0f));
+            for(int step = 0; step < 4; step++)
+            {
+                const float dz = 1.35f + float(step) * 0.40f;
+                physent probe = *pl;
+                probe.o.x += fdx * 0.45f;
+                probe.o.y += fdy * 0.45f;
+                probe.o.z += dz;
+                if(!collide(&probe, false, 0.0f, 0.0f))
+                {
+                    physent dropcheck = probe;
+                    dropcheck.o.z -= 0.48f;
+                    if(collide(&dropcheck, false, 0.0f, 0.0f))
+                    {
+                        // Snap down onto the exact top surface so mantle lands flush without bounce/hover
+                        for(int s = 0; s < 14; s++)
+                        {
+                            probe.o.z -= 0.04f;
+                            if(collide(&probe, false, 0.0f, 0.0f))
+                            {
+                                probe.o.z += 0.04f;
+                                break;
+                            }
+                        }
+                        if(probe.o.z - pl->o.z <= 1.28f) continue; // Ignore normal stairs handled natively
+                        last_vault_ms = lastmillis;
+                        gunplay_on_step_z(probe.o.z - pl->o.z);
+                        pl->o = probe.o;
+                        pl->vel.z = 0.0f;
+                        pl->onfloor = true;
+                        pl->timeinair = 0;
+                        collided = false;
+                        pl->stuck = false;
+                        gunplay_on_vault();
+                        audiomgr.playsoundc(S_SOFTLAND, pl);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if(collided) pl->oncollision();
     else pl->onmoved(oldorigin.sub(pl->o));
 
@@ -766,7 +1039,7 @@ void moveplayer(physent *pl, int moveres, bool local, int curtime)
     // apply volume-resize when crouching
     if(pl->type==ENT_PLAYER || pl->type==ENT_BOT)
     {
-        if(!intermission && !ispaused && (pl == player1 || pl->type == ENT_BOT)) updatecrouch((playerent *)pl, pl->trycrouch);
+        if(!intermission && !ispaused && (pl == player1 || pl->type == ENT_BOT)) updatecrouch((playerent *)pl, pl->trycrouch || (pl == player1 && gunplay_is_sliding()));
         const float croucheyeheight = pl->maxeyeheight*3.0f/4.0f;
         resizephysent(pl, moveres, curtime, croucheyeheight, pl->maxeyeheight);
     }
@@ -778,13 +1051,13 @@ int physsteps = 0, physframetime = PHYSFRAMETIME, lastphysframe = 0;
 
 void physicsframe()          // optimally schedule physics frames inside the graphics frames
 {
-    int diff = lastmillis - lastphysframe;
-    if(diff <= 0) physsteps = 0;
+    double diff = lastmillis_f - double(lastphysframe);
+    if(diff <= 0.0) physsteps = 0;
     else
     {
         extern int gamespeed;
         physframetime = clamp((PHYSFRAMETIME*gamespeed)/100, 1, PHYSFRAMETIME);
-        physsteps = (diff + physframetime - 1)/physframetime;
+        physsteps = int(ceil(diff / double(physframetime)));
         lastphysframe += physsteps * physframetime;
         if(!multiplayer(NULL) && physsteps > 1000) physsteps = 1000;
     }
@@ -797,11 +1070,11 @@ void interppos(physent *pl)
     pl->o = pl->newpos;
     pl->o.z += pl->eyeheight;
 
-    int diff = lastphysframe - lastmillis;
-    if(diff <= 0 || !physinterp) return;
+    double diff = double(lastphysframe) - lastmillis_f;
+    if(diff <= 0.0 || !physinterp) return;
 
     vec deltapos(pl->deltapos);
-    deltapos.mul(min(diff, physframetime)/float(physframetime));
+    deltapos.mul(float(min(diff, double(physframetime)) / double(physframetime)));
     pl->o.add(deltapos);
 }
 
@@ -858,6 +1131,15 @@ void attack(bool on)
 void jumpn(bool on)
 {
     static bool wason = false;
+    if(on && !wason && gunplay_is_sliding())
+    {
+        // Tactical slide-cancel jump
+        gunplay_cancel_slide();
+        player1->trycrouch = false;
+        updatecrouch(player1, false);
+    }
+    if(on && !wason && !intermission && !player1->isspectating() && !ispaused)
+        last_jump_press_ms = lastmillis;
     player1->jumpnext = on && !wason && !player1->crouching && !intermission && !player1->isspectating() && !ispaused;
     wason = on;
     if(player1->isspectating())
@@ -870,7 +1152,7 @@ void updatecrouch(playerent *p, bool on)
 {
     if(p->crouching == on) return;
     if(p->state == CS_EDITING) return; // don't apply regular crouch physics in editfly
-    const float crouchspeed = 0.6f;
+    const float crouchspeed = (p == player1 && gunplay_is_sliding()) ? 1.35f : 0.6f;
     p->crouching = on;
     p->eyeheightvel = on ? -crouchspeed : crouchspeed;
     if(p==player1) audiomgr.playsoundc(on ? S_CROUCH : S_UNCROUCH);
@@ -879,6 +1161,13 @@ void updatecrouch(playerent *p, bool on)
 void crouch(bool on)
 {
     if(player1->isspectating() && on) return;
+    if(on && !player1->trycrouch && player1->state == CS_ALIVE && !editmode && !player1->inwater)
+    {
+        if(gunplay_try_slide(player1->onfloor, player1->move, player1->strafe, player1->yaw))
+        {
+            updatecrouch(player1, true);
+        }
+    }
     player1->trycrouch = on;
 }
 
@@ -922,17 +1211,26 @@ void mousemove(int idx, int idy)
         dx = fdx = dx * ( 1.0f - k ) + fdx * k;
         dy = fdy = dy * ( 1.0f - k ) + fdy * k;
     }
+    extern float fov;
+    extern int scopefov;
     double cursens = sensitivity;                                                                                       // basic unscoped sensitivity
     if(mouseaccel > 0.0001f && curtime && (idx || idy)) cursens += 0.02f * mouseaccel * sqrtf(dx*dx + dy*dy)/curtime;   // optionally accelerated
-    if(zooming)
+    if(gunplay_is_enabled())
+    {
+        if(zooming && scopesens > 0.0001f) cursens = scopesens;
+        else cursens *= gunplay_mouse_sens_multiplier(fov, float(scopefov), player1->weaponsel && player1->weaponsel->type == GUN_SNIPER);
+    }
+    else if(zooming)
     {                                                                                                                   //      when scoped:
         if(scopesens > 0.0001f) cursens = scopesens;                                                                    //          if specified, use dedicated (fixed) scope sensitivity
         else cursens *= autoscopesens ? autoscopesensscale : scopesensscale;                                            //          or adjust sensitivity by given (fixed) factor or based on scopefov/fov
     }
     cursens /= 33.0f * sensitivityscale;                                                                                // final scaling
 
+    float dpitch = -(float) (dy * cursens * (invmouse ? -1 : 1));
     camera1->yaw += (float) (dx * cursens);
-    camera1->pitch -= (float) (dy * cursens * (invmouse ? -1 : 1));
+    camera1->pitch += dpitch;
+    if(camera1 == player1) gunplay_on_player_mouse_pitch(dpitch);
 
     fixcamerarange();
     if(camera1!=player1 && player1->spectatemode!=SM_DEATHCAM)

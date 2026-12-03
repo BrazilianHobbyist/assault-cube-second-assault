@@ -6,7 +6,7 @@
 
 VARP(gainscale, 1, 90, 100);
 int warn_about_unregistered_sound = 0;
-location::location(int sound, const worldobjreference &r, int priority) : cfg(NULL), src(NULL), ref(NULL), stale(false), playmillis(0)
+location::location(int sound, const worldobjreference &r, int priority) : cfg(NULL), src(NULL), ref(NULL), stale(false), playmillis(0), occlusion(0.0f), last_occl_ms(0), last_vol_mult(1.0f)
 {
     vector<soundconfig> &sounds = (r.type==worldobjreference::WR_ENTITY ? mapsounds : gamesounds);
     if(!sounds.inrange(sound))
@@ -96,39 +96,76 @@ void location::onsourcereassign(source *s)
     }
 }
 
+extern int modernaudio, audio_occlusion, audio_ducking;
+
 void location::updatepos()
 {
     ASSERT(ref); // was: ASSERT(!stale && ref);
     if(stale) return;
 
     const vec &pos = ref->currentposition();
+    const float cam_dist = camera1->o.dist(pos);
 
     // forced fadeout radius
     bool volumeadjust = (cfg->model==soundconfig::DM_LINEAR);
     float forcedvol = 1.0f;
     if(volumeadjust)
     {
-        float dist = camera1->o.dist(pos);
-        if(dist>cfg->audibleradius) forcedvol = 0.0f;
-        else if(dist<0) forcedvol = 1.0f;
-        else forcedvol = 1.0f-(dist/cfg->audibleradius);
+        if(cfg->audibleradius <= 0) forcedvol = 1.0f;
+        else if(cam_dist > cfg->audibleradius) forcedvol = 0.0f;
+        else if(cam_dist < 0.0f) forcedvol = 1.0f;
+        else forcedvol = 1.0f - (cam_dist / cfg->audibleradius);
     }
+
+    auto compute_occlusion = [&]() -> float {
+        if(!modernaudio || !audio_occlusion || ref->nodistance() || cam_dist <= 2.5f || cam_dist >= 96.0f)
+        {
+            occlusion = 0.0f;
+            return 0.0f;
+        }
+        if(last_occl_ms == 0 || totalmillis - last_occl_ms >= 60)
+        {
+            const bool first_probe = (last_occl_ms == 0);
+            last_occl_ms = totalmillis;
+            vec from = camera1->o;
+            vec target = pos;
+            target.z += 0.5f;
+            vec probe = target;
+            intersectgeometry(from, probe);
+            const float target_occ = (probe.dist(target) > 0.35f) ? 1.0f : 0.0f;
+            occlusion += (target_occ - occlusion) * (first_probe ? 1.0f : 0.45f);
+        }
+        return occlusion;
+    };
+
+    const int flags = audiomgr_sound_flags(cfg);
 
     // reference determines the used model
     switch(ref->type)
     {
-        case worldobjreference::WR_CAMERA: break;
+        case worldobjreference::WR_CAMERA:
+        {
+            occlusion = 0.0f;
+            const bool is_ui_or_hit = audiomgr_is_ui_or_hit(cfg, ref->nodistance());
+            audiomgr_apply_efx_source(src->id, flags, is_ui_or_hit, 0.0f, 0.0f);
+            break;
+        }
         case worldobjreference::WR_PHYSENT:
         {
             if(!ref->nodistance()) src->position(pos);
-            if(volumeadjust) setvolume(forcedvol);
+            const float occ = compute_occlusion();
+            const float occ_gain = 1.0f - 0.36f * occ;
+            const float target_vol = forcedvol * occ_gain;
+            if(volumeadjust || occ > 0.01f || fabsf(last_vol_mult - target_vol) > 0.005f) setvolume(target_vol);
+            audiomgr_apply_efx_source(src->id, flags, false, ref->nodistance() ? 0.0f : cam_dist, occ);
             break;
         }
         case worldobjreference::WR_ENTITY:
         {
             entityreference &eref = *(entityreference *)ref;
-            const float vol = eref.ent->attr4<=0.0f ? 1.0f : eref.ent->attr4/255.0f;
-            float dist = camera1->o.dist(pos);
+            const float duck = (modernaudio && audio_ducking) ? audiomgr_ducking_gain() : 1.0f;
+            const float vol = max(0.0f, (eref.ent->attr4 <= 0.0f ? 1.0f : eref.ent->attr4 / 255.0f) * duck);
+            float dist = cam_dist;
 
             if(ref->nodistance())
             {
@@ -137,12 +174,13 @@ void location::updatepos()
                 const float innerradius = float(eref.ent->attr3); // full gain area / size property
                 const float outerradius = float(eref.ent->attr2); // fading gain area / radius property
 
-                if(dist <= innerradius) src->gain(1.0f*vol); // inside full gain area
+                if(outerradius <= 0.0f || dist <= innerradius) src->gain(1.0f * vol); // inside full gain area (or infinite radius)
+                else if(outerradius <= innerradius) src->gain(0.0f); // degenerate radius range
                 else if(dist <= outerradius) // inside fading gain area
                 {
-                    const float fadeoutdistance = outerradius-innerradius;
-                    const float fadeout = dist-innerradius;
-                    src->gain((1.0f - fadeout/fadeoutdistance)*vol);
+                    const float fadeoutdistance = outerradius - innerradius;
+                    const float fadeout = dist - innerradius;
+                    src->gain((1.0f - fadeout / fadeoutdistance) * vol);
                 }
                 else src->gain(0.0f); // outside entity
             }
@@ -157,7 +195,11 @@ void location::updatepos()
         case worldobjreference::WR_STATICPOS:
         {
             if(!ref->nodistance()) src->position(pos);
-            if(volumeadjust) setvolume(forcedvol);
+            const float occ = compute_occlusion();
+            const float occ_gain = 1.0f - 0.36f * occ;
+            const float target_vol = forcedvol * occ_gain;
+            if(volumeadjust || occ > 0.01f || fabsf(last_vol_mult - target_vol) > 0.005f) setvolume(target_vol);
+            audiomgr_apply_efx_source(src->id, flags, false, cam_dist, occ);
             break;
         }
     }
@@ -165,7 +207,7 @@ void location::updatepos()
 
 void location::update()
 {
-    if(stale) return;
+    if(stale || !src) return;
 
     switch(src->state())
     {
@@ -198,8 +240,9 @@ void location::pitch(float p)
 
 bool location::setvolume(float v)
 {
-    if(stale) return false;
-    return src->gain(cfg->vol/100.0f*((float)gainscale)/100.0f*v);
+    if(stale || !src) return false;
+    last_vol_mult = max(0.0f, v);
+    return src->gain(cfg->vol/100.0f*((float)gainscale)/100.0f*last_vol_mult);
 }
 
 void location::offset(float secs)
@@ -218,7 +261,7 @@ float location::offset()
 
 void location::drop()
 {
-    src->stop();
+    if(src) src->stop();
     stale = true; // drop from collection on next update cycle
 }
 
@@ -290,6 +333,7 @@ void locvector::forcepitch(float pitch)
 // delete all sounds except world-neutral sounds like GUI/notification
 void locvector::deleteworldobjsounds()
 {
+    if(!gamesounds.inrange(S_VOTEFAIL)) { deletecontents(); return; }
     loopv(*this)
     {
         location *l = buf[i];

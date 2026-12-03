@@ -5017,17 +5017,8 @@ void fatal(const char *s, ...)
     exit(EXIT_FAILURE);
 }
 
-int main(int argc, char **argv)
+static int server_main_impl(int argc, char **argv)
 {
-    #ifdef WIN32
-    //atexit((void (__cdecl *)(void))_CrtDumpMemoryLeaks);
-    #ifndef _DEBUG
-    #ifndef __GNUC__
-    __try {
-    #endif
-    #endif
-    #endif
-
     setlocale(LC_ALL, "POSIX");
     entropy_init(time(NULL) + (uint)(size_t)&scl + (uint)(size_t)"" + (uint)(size_t)entropy_init + (int)enet_time_get());
 
@@ -5054,7 +5045,14 @@ int main(int argc, char **argv)
     if(enet_initialize() < 0) fatal("Unable to initialise network module");
     initserver(true);
     return EXIT_SUCCESS;
+}
 
+int main(int argc, char **argv)
+{
+    #if defined(WIN32) && !defined(_DEBUG) && !defined(__GNUC__)
+    __try {
+    #endif
+    return server_main_impl(argc, argv);
     #if defined(WIN32) && !defined(_DEBUG) && !defined(__GNUC__)
     } __except(stackdumper(0, GetExceptionInformation()), EXCEPTION_CONTINUE_SEARCH) { return 0; }
     #endif

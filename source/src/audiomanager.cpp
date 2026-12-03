@@ -1,6 +1,300 @@
 // audio interface of the engine
 
 #include "cube.h"
+#include "gunplay.h"
+#include "bot/bot.h"
+#include <cctype>
+#include <AL/alext.h>
+#include <AL/efx.h>
+
+extern int soundchannels;
+
+VARP(modernaudio, 0, 1, 1);
+VARFP(audio_reverb, 0, 1, 1, audiomgr_update_efx_mix());
+FVARFP(audio_reverb_mix, 0.0f, 0.22f, 0.75f, audiomgr_update_efx_mix());
+VARP(audio_muffle, 0, 1, 1);
+VARP(audio_surface, 0, 1, 1);
+VARP(audio_occlusion, 0, 1, 1);
+VARFP(audio_dynreverb, 0, 1, 1, audiomgr_update_efx_mix());
+VARP(audio_ducking, 0, 1, 1);
+
+static bool str_contains_ci(const char *hay, const char *needle)
+{
+    if(!hay || !needle || !*needle) return false;
+    for(const char *p = hay; *p; p++)
+    {
+        const char *a = p, *b = needle;
+        while(*a && *b && std::tolower((unsigned char)*a) == std::tolower((unsigned char)*b)) { a++; b++; }
+        if(!*b) return true;
+    }
+    return false;
+}
+
+namespace
+{
+    bool g_efx_ready = false;
+    ALuint g_reverb_effect = 0;
+    ALuint g_reverb_slot = 0;
+    ALuint g_lp_filters[5] = {}; // quantized HF gains: 0.16, 0.30, 0.48, 0.72, 1.00
+    int g_global_muffle_level = 4; // 4 = completely open (1.0 HF), 0 = heavily muffled (low HP / stun / underwater)
+
+    int g_snd_modern_hit = -1;
+    int g_snd_modern_headshot = -1;
+    int g_snd_modern_slide = -1;
+    int g_snd_modern_armor_break = -1;
+    int g_snd_modern_dryfire = -1;
+    int g_snd_modern_reload_click = -1;
+
+    float g_room_indoor = 0.35f;
+    float g_room_size = 0.50f;
+    float g_last_applied_indoor = -1.0f;
+    int   g_last_reverb_probe_ms = 0;
+    int   g_occluded_count = 0;
+    int   g_duck_until_ms = 0;
+
+    LPALGENEFFECTS p_alGenEffects = nullptr;
+    LPALDELETEEFFECTS p_alDeleteEffects = nullptr;
+    LPALEFFECTI p_alEffecti = nullptr;
+    LPALEFFECTF p_alEffectf = nullptr;
+    LPALGENAUXILIARYEFFECTSLOTS p_alGenAuxiliaryEffectSlots = nullptr;
+    LPALDELETEAUXILIARYEFFECTSLOTS p_alDeleteAuxiliaryEffectSlots = nullptr;
+    LPALAUXILIARYEFFECTSLOTI p_alAuxiliaryEffectSloti = nullptr;
+    LPALAUXILIARYEFFECTSLOTF p_alAuxiliaryEffectSlotf = nullptr;
+    LPALGENFILTERS p_alGenFilters = nullptr;
+    LPALDELETEFILTERS p_alDeleteFilters = nullptr;
+    LPALFILTERI p_alFilteri = nullptr;
+    LPALFILTERF p_alFilterf = nullptr;
+
+    void init_efx(ALCdevice *dev)
+    {
+        g_efx_ready = false;
+        if(!dev || !alcIsExtensionPresent(dev, "ALC_EXT_EFX")) return;
+
+        p_alGenEffects                 = (LPALGENEFFECTS)alGetProcAddress("alGenEffects");
+        p_alDeleteEffects              = (LPALDELETEEFFECTS)alGetProcAddress("alDeleteEffects");
+        p_alEffecti                    = (LPALEFFECTI)alGetProcAddress("alEffecti");
+        p_alEffectf                    = (LPALEFFECTF)alGetProcAddress("alEffectf");
+        p_alGenAuxiliaryEffectSlots    = (LPALGENAUXILIARYEFFECTSLOTS)alGetProcAddress("alGenAuxiliaryEffectSlots");
+        p_alDeleteAuxiliaryEffectSlots = (LPALDELETEAUXILIARYEFFECTSLOTS)alGetProcAddress("alDeleteAuxiliaryEffectSlots");
+        p_alAuxiliaryEffectSloti       = (LPALAUXILIARYEFFECTSLOTI)alGetProcAddress("alAuxiliaryEffectSloti");
+        p_alAuxiliaryEffectSlotf       = (LPALAUXILIARYEFFECTSLOTF)alGetProcAddress("alAuxiliaryEffectSlotf");
+        p_alGenFilters                 = (LPALGENFILTERS)alGetProcAddress("alGenFilters");
+        p_alDeleteFilters              = (LPALDELETEFILTERS)alGetProcAddress("alDeleteFilters");
+        p_alFilteri                    = (LPALFILTERI)alGetProcAddress("alFilteri");
+        p_alFilterf                    = (LPALFILTERF)alGetProcAddress("alFilterf");
+
+        if(!p_alGenEffects || !p_alDeleteEffects || !p_alEffecti || !p_alEffectf ||
+           !p_alGenAuxiliaryEffectSlots || !p_alDeleteAuxiliaryEffectSlots ||
+           !p_alAuxiliaryEffectSloti || !p_alAuxiliaryEffectSlotf ||
+           !p_alGenFilters || !p_alDeleteFilters || !p_alFilteri || !p_alFilterf)
+            return;
+
+        alclearerr();
+        p_alGenAuxiliaryEffectSlots(1, &g_reverb_slot);
+        p_alGenEffects(1, &g_reverb_effect);
+        if(alGetError() != AL_NO_ERROR || !g_reverb_slot || !g_reverb_effect) return;
+
+        // Subtle urban concrete / indoor tactical tail (never washes out footsteps)
+        p_alEffecti(g_reverb_effect, AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
+        if(alGetError() != AL_NO_ERROR)
+        {
+            p_alEffecti(g_reverb_effect, AL_EFFECT_TYPE, AL_EFFECT_REVERB);
+        }
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_DENSITY, 0.85f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_DIFFUSION, 0.82f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_GAIN, 0.28f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_GAINHF, 0.72f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_DECAY_TIME, 0.72f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_DECAY_HFRATIO, 0.68f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_REFLECTIONS_GAIN, 0.34f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_REFLECTIONS_DELAY, 0.014f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_LATE_REVERB_GAIN, 0.42f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_LATE_REVERB_DELAY, 0.028f);
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_AIR_ABSORPTION_GAINHF, 0.992f);
+
+        p_alAuxiliaryEffectSloti(g_reverb_slot, AL_EFFECTSLOT_EFFECT, ALint(g_reverb_effect));
+        p_alAuxiliaryEffectSlotf(g_reverb_slot, AL_EFFECTSLOT_GAIN, audio_reverb ? audio_reverb_mix : 0.0f);
+
+        static const float kGainHF[5] = { 0.16f, 0.30f, 0.48f, 0.72f, 1.00f };
+        static const float kGain[5]   = { 0.76f, 0.88f, 0.96f, 1.00f, 1.00f };
+        p_alGenFilters(5, g_lp_filters);
+        for(int i = 0; i < 5; i++)
+        {
+            p_alFilteri(g_lp_filters[i], AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+            p_alFilterf(g_lp_filters[i], AL_LOWPASS_GAIN, kGain[i]);
+            p_alFilterf(g_lp_filters[i], AL_LOWPASS_GAINHF, kGainHF[i]);
+        }
+
+        alclearerr();
+        g_efx_ready = true;
+        clientlogf("Audio EFX: enabled (EAXReverb + 5-stage LowPass)");
+    }
+
+    void shutdown_efx()
+    {
+        if(!g_efx_ready) return;
+        if(p_alDeleteFilters) p_alDeleteFilters(5, g_lp_filters);
+        if(p_alDeleteEffects && g_reverb_effect) p_alDeleteEffects(1, &g_reverb_effect);
+        if(p_alDeleteAuxiliaryEffectSlots && g_reverb_slot) p_alDeleteAuxiliaryEffectSlots(1, &g_reverb_slot);
+        memset(g_lp_filters, 0, sizeof(g_lp_filters));
+        g_reverb_effect = 0;
+        g_reverb_slot = 0;
+        g_efx_ready = false;
+    }
+
+    float modern_pitch_jitter(int snd_id)
+    {
+        if(!modernaudio) return 1.0f;
+        switch(snd_id)
+        {
+            case S_KNIFE: case S_PISTOL: case S_CARBINE: case S_SHOTGUN:
+            case S_SUBGUN: case S_SNIPER: case S_ASSAULT:
+                return 0.972f + float(rnd(56)) * 0.001f; // +/- 2.8% humanization
+            case S_BULLETAIR1: case S_BULLETAIR2: case S_BULLETHIT:
+            case S_FOOTSTEPS: case S_FOOTSTEPSCROUCH: case S_WATERFOOTSTEPS: case S_WATERFOOTSTEPSCROUCH:
+            case S_PAIN1: case S_PAIN2: case S_PAIN3: case S_PAIN4: case S_PAIN5:
+            case S_GRENADEBOUNCE1: case S_GRENADEBOUNCE2:
+                return 0.945f + float(rnd(110)) * 0.001f; // +/- 5.5%
+            default:
+                return 1.0f;
+        }
+    }
+}
+
+void audiomgr_update_efx_mix()
+{
+    if(!g_efx_ready || !p_alAuxiliaryEffectSlotf || !g_reverb_slot) return;
+    const float env_scale = (audio_dynreverb ? (0.45f + 0.65f * g_room_indoor) : 1.0f);
+    p_alAuxiliaryEffectSlotf(g_reverb_slot, AL_EFFECTSLOT_GAIN, (modernaudio && audio_reverb) ? (audio_reverb_mix * env_scale) : 0.0f);
+}
+
+bool audiomgr_efx_active()
+{
+    return g_efx_ready;
+}
+
+float audiomgr_room_indoor() { return g_room_indoor; }
+int   audiomgr_occluded_count() { return g_occluded_count; }
+float audiomgr_ducking_gain()
+{
+    if(!modernaudio || !audio_ducking || g_duck_until_ms <= totalmillis) return 1.0f;
+    const float remain = clamp(float(g_duck_until_ms - totalmillis) / 420.0f, 0.0f, 1.0f);
+    return 1.0f - 0.45f * remain;
+}
+
+static void update_dynamic_reverb()
+{
+    if(!g_efx_ready || !p_alEffectf || !p_alAuxiliaryEffectSloti || !g_reverb_effect || !g_reverb_slot) return;
+    if(!modernaudio || !audio_reverb || !audio_dynreverb || !camera1) return;
+    if(g_last_reverb_probe_ms != 0 && totalmillis - g_last_reverb_probe_ms < 100) return;
+    g_last_reverb_probe_ms = totalmillis;
+
+    const int ix = int(camera1->o.x);
+    const int iy = int(camera1->o.y);
+    bool open_sky = true;
+    float ceil_h = 28.0f;
+    if(!OUTBORD(ix, iy))
+    {
+        sqr *s = S(ix, iy);
+        open_sky = (s->ctex == DEFAULT_SKY);
+        if(!open_sky) ceil_h = clamp(float(s->ceil) - camera1->o.z, 1.0f, 28.0f);
+    }
+
+    static const vec kDirs[4] = {
+        vec(1.0f, 0.0f, 0.0f), vec(-1.0f, 0.0f, 0.0f),
+        vec(0.0f, 1.0f, 0.0f), vec(0.0f, -1.0f, 0.0f)
+    };
+    const vec from = camera1->o;
+    float sum_wall = 0.0f;
+    for(int i = 0; i < 4; i++)
+    {
+        vec probe = from;
+        probe.add(vec(kDirs[i]).mul(32.0f));
+        intersectgeometry(from, probe);
+        sum_wall += from.dist(probe);
+    }
+    const float avg_wall = sum_wall * 0.25f;
+
+    const float horiz_closed = clamp(1.0f - (avg_wall - 4.0f) / 22.0f, 0.0f, 1.0f);
+    const float ceil_closed  = open_sky ? 0.0f : clamp(1.0f - (ceil_h - 3.0f) / 18.0f, 0.25f, 1.0f);
+    const float indoor_target = clamp(ceil_closed * 0.60f + horiz_closed * 0.40f, 0.0f, 1.0f);
+    const float size_target   = clamp((avg_wall / 26.0f) * 0.60f + (ceil_h / 24.0f) * 0.40f, 0.0f, 1.0f);
+
+    g_room_indoor += (indoor_target - g_room_indoor) * 0.25f;
+    g_room_size   += (size_target - g_room_size) * 0.25f;
+
+    if(g_last_applied_indoor < 0.0f || fabsf(g_room_indoor - g_last_applied_indoor) > 0.025f)
+    {
+        g_last_applied_indoor = g_room_indoor;
+        const float decay_time = 0.42f + g_room_indoor * (0.45f + 0.50f * g_room_size);
+        const float refl_gain  = 0.16f + g_room_indoor * 0.30f;
+        const float late_gain  = 0.18f + g_room_indoor * 0.40f;
+        const float gain_hf    = 0.56f + g_room_indoor * 0.24f;
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_DECAY_TIME, clamp(decay_time, 0.35f, 1.50f));
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_REFLECTIONS_GAIN, clamp(refl_gain, 0.05f, 0.65f));
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_LATE_REVERB_GAIN, clamp(late_gain, 0.05f, 0.75f));
+        p_alEffectf(g_reverb_effect, AL_EAXREVERB_GAINHF, clamp(gain_hf, 0.35f, 0.90f));
+        p_alAuxiliaryEffectSloti(g_reverb_slot, AL_EFFECTSLOT_EFFECT, ALint(g_reverb_effect));
+        audiomgr_update_efx_mix();
+    }
+}
+
+void audiomgr_clear_efx_source(ALuint src_id)
+{
+    if(!g_efx_ready || !src_id) return;
+    alSourcei(src_id, AL_DIRECT_FILTER, AL_FILTER_NULL);
+    alSource3i(src_id, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+}
+
+void audiomgr_apply_efx_source(ALuint src_id, int sound_flags, bool is_ui_or_hit, float dist, float occlusion)
+{
+    if(!g_efx_ready || !src_id) return;
+
+    int lp_lvl = 4;
+    if(modernaudio && audio_muffle && !is_ui_or_hit)
+    {
+        lp_lvl = g_global_muffle_level;
+        // Distance atmospheric air-absorption for distant gunfire/explosions
+        if(dist > 45.0f) lp_lvl = min(lp_lvl, 1);
+        else if(dist > 26.0f) lp_lvl = min(lp_lvl, 2);
+        else if(dist > 14.0f) lp_lvl = min(lp_lvl, 3);
+    }
+
+    if(modernaudio && audio_occlusion && !is_ui_or_hit && occlusion > 0.05f)
+    {
+        const int occ_drop = int(occlusion * 3.0f + 0.5f);
+        lp_lvl = max(0, lp_lvl - occ_drop);
+    }
+
+    alSourcei(src_id, AL_DIRECT_FILTER, g_lp_filters[clamp(lp_lvl, 0, 4)]);
+
+    const bool want_rev = modernaudio && audio_reverb && !is_ui_or_hit &&
+                          (sound_flags & ((1 << SC_WEAPON) | (1 << SC_BULLET) | (1 << SC_MOVEMENT) | (1 << SC_PAIN) | (1 << SC_VOICECOM))) != 0;
+    alSource3i(src_id, AL_AUXILIARY_SEND_FILTER, want_rev ? ALint(g_reverb_slot) : AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
+}
+
+int audiomgr_sound_flags(const soundconfig *cfg)
+{
+    if(!cfg || gamesounds.empty()) return (1 << SC_WEAPON);
+    const ptrdiff_t idx = cfg - gamesounds.getbuf();
+    if(idx >= 0 && idx < min(int(S_NULL), gamesounds.length()))
+        return soundcfg[idx].flags;
+    if(idx == g_snd_modern_hit || idx == g_snd_modern_headshot || idx == g_snd_modern_armor_break)
+        return (1 << SC_OTHER);
+    if(idx == g_snd_modern_slide)
+        return (1 << SC_MOVEMENT);
+    return (1 << SC_WEAPON);
+}
+
+bool audiomgr_is_ui_or_hit(const soundconfig *cfg, bool nodistance)
+{
+    if(!cfg || !nodistance || gamesounds.empty()) return false;
+    const ptrdiff_t idx = cfg - gamesounds.getbuf();
+    if(idx == S_UNDERWATER || idx == S_TINNITUS || idx == S_HEARTBEAT) return false;
+    if(idx == g_snd_modern_hit || idx == g_snd_modern_headshot || idx == g_snd_modern_armor_break) return true;
+    const int flags = audiomgr_sound_flags(cfg);
+    return (flags & ((1 << SC_OTHER) | (1 << SC_BULLET))) != 0;
+}
 
 #define DEBUGCOND (audiodebug==1)
 
@@ -19,6 +313,37 @@ audiomanager::audiomanager()
     device = NULL;
     context = NULL;
 }
+
+VARFP(hrtf, 0, 1, 1, audiomgr.applyhrtf());
+
+static bool g_hrtf_enabled = false;
+static string g_hrtf_specifier = "n/a";
+
+static void query_hrtf_state(ALCdevice *dev)
+{
+    g_hrtf_enabled = false;
+    copystring(g_hrtf_specifier, "unsupported");
+    if(!dev || !alcIsExtensionPresent(dev, "ALC_SOFT_HRTF")) return;
+    ALCint state = 0;
+    alcGetIntegerv(dev, ALC_HRTF_STATUS_SOFT, 1, &state);
+    g_hrtf_enabled = (state == ALC_HRTF_ENABLED_SOFT || state == ALC_HRTF_HEADPHONES_DETECTED_SOFT);
+    const ALCchar *spec = alcGetString(dev, ALC_HRTF_SPECIFIER_SOFT);
+    copystring(g_hrtf_specifier, spec && spec[0] ? spec : (g_hrtf_enabled ? "enabled" : "disabled"));
+}
+
+void audiomanager::applyhrtf()
+{
+    if(nosound || !device || !alcIsExtensionPresent(device, "ALC_SOFT_HRTF")) return;
+    LPALCRESETDEVICESOFT resetDevice = (LPALCRESETDEVICESOFT)alcGetProcAddress(device, "alcResetDeviceSOFT");
+    if(!resetDevice) return;
+    ALCint attrs[] = { ALC_HRTF_SOFT, hrtf ? ALC_TRUE : ALC_FALSE, 0 };
+    resetDevice(device, attrs);
+    query_hrtf_state(device);
+    conoutf("Audio HRTF: %s (%s)", g_hrtf_enabled ? "enabled" : "disabled", g_hrtf_specifier);
+}
+
+bool audiomanager::hrtfactive() const { return g_hrtf_enabled; }
+const char *audiomanager::hrtfspecifier() const { return g_hrtf_specifier; }
 
 void audiomanager::initsound()
 {
@@ -57,7 +382,9 @@ void audiomanager::initsound()
 
     if(device)
     {
-        context = alcCreateContext(device, NULL);
+        const bool has_hrtf = alcIsExtensionPresent(device, "ALC_SOFT_HRTF") != ALC_FALSE;
+        ALCint attrs[] = { ALC_HRTF_SOFT, hrtf ? ALC_TRUE : ALC_FALSE, 0 };
+        context = alcCreateContext(device, has_hrtf ? attrs : NULL);
         if(context)
         {
             alcMakeContextCurrent(context);
@@ -67,9 +394,12 @@ void audiomanager::initsound()
             // backend infos
             conoutf("Sound: %s / %s (%s)", alcGetString(device, ALC_DEVICE_SPECIFIER), alGetString(AL_RENDERER), alGetString(AL_VENDOR));
             conoutf("Driver: %s", alGetString(AL_VERSION));
+            query_hrtf_state(device);
+            conoutf("Audio HRTF: %s (%s)", g_hrtf_enabled ? "enabled" : "disabled", g_hrtf_specifier);
 
-            // allocate OpenAL resources
-            sourcescheduler::instance().init(16);
+            // allocate OpenAL resources (expanded pool prevents voice starvation in firefights)
+            sourcescheduler::instance().init(max(64, soundchannels));
+            init_efx(device);
 
             // let the stream get the first source from the scheduler
             gamemusic = new oggstream();
@@ -83,8 +413,8 @@ void audiomanager::initsound()
     if(nosound)
     {
         ALERR;
-        if(context) alcDestroyContext(context);
-        if(device) alcCloseDevice(device);
+        if(context) { alcDestroyContext(context); context = NULL; }
+        if(device) { alcCloseDevice(device); device = NULL; }
         conoutf("sound initialization failed!");
     }
 }
@@ -213,7 +543,6 @@ int audiomanager::findsound(const char *name, int vol, vector<soundconfig> &soun
 int audiomanager::addsound(const char *name, int vol, int maxuses, bool loop, vector<soundconfig> &sounds, bool load, int audibleradius)
 {
     if(nosound) return -1;
-    if(!soundvol) return -1;
 
     // check if the sound was already registered
     int index = findsound(name, vol, sounds);
@@ -282,13 +611,16 @@ void audiomanager::soundcleanup()
 
     // kill scheduler
     sourcescheduler::instance().reset();
+    shutdown_efx();
 
     bufferpool.clear();
+    musics.deletearrays();
 
     // shutdown openal
     alcMakeContextCurrent(NULL);
-    if(context) alcDestroyContext(context);
-    if(device) alcCloseDevice(device);
+    if(context) { alcDestroyContext(context); context = NULL; }
+    if(device) { alcCloseDevice(device); device = NULL; }
+    nosound = true;
 }
 
 // clear world-related sounds, called on mapchange
@@ -363,20 +695,56 @@ void audiomanager::updateplayerfootsteps(playerent *p)
         else stepsound = water ? S_WATERFOOTSTEPS : S_FOOTSTEPS; // normal
 
         // proc existing sounds
+        location *active_loc = NULL;
         bool isplaying = false;
         loopi(sizeof(locs)/sizeof(locs[0]))
         {
             location *l = locs[i];
             if(!l) continue;
-            if(i+S_FOOTSTEPS==stepsound) isplaying = true; // already playing
+            if(i+S_FOOTSTEPS==stepsound) { isplaying = true; active_loc = l; } // already playing
             else l->drop(); // different footstep sound, drop it
         }
 
+        float surf_pitch = 1.0f;
+        if(modernaudio && audio_surface && !water && !OUTBORD((int)p->o.x, (int)p->o.y))
+        {
+            extern const char *gettextureslot(int i);
+            const char *texslot = gettextureslot(S((int)p->o.x, (int)p->o.y)->ftex);
+            if(texslot)
+            {
+                if(str_contains_ci(texslot, "metal") || str_contains_ci(texslot, "steel") ||
+                   str_contains_ci(texslot, "grate") || str_contains_ci(texslot, "iron") ||
+                   str_contains_ci(texslot, "pipe"))
+                    surf_pitch = 1.18f;
+                else if(str_contains_ci(texslot, "wood") || str_contains_ci(texslot, "plank") ||
+                        str_contains_ci(texslot, "crate") || str_contains_ci(texslot, "door"))
+                    surf_pitch = 0.88f;
+                else if(str_contains_ci(texslot, "sand") || str_contains_ci(texslot, "dirt") ||
+                        str_contains_ci(texslot, "grass") || str_contains_ci(texslot, "mud") ||
+                        str_contains_ci(texslot, "snow") || str_contains_ci(texslot, "gravel"))
+                    surf_pitch = 0.80f;
+            }
+        }
+        if(modernaudio && p == player1 && gunplay_is_sprinting() && !p->crouching)
+            surf_pitch *= 1.12f;
+
+        static float last_local_pitch = 1.0f;
         if(!isplaying)
         {
             // play
             float rndoffset = float(rnd(500))/500.0f;
-            _playsound(stepsound, ref, local ? SP_HIGH : SP_LOW, rndoffset);
+            active_loc = _playsound(stepsound, ref, local ? SP_HIGH : SP_LOW, rndoffset);
+            if(active_loc && !active_loc->stale && surf_pitch != 1.0f)
+                active_loc->pitch(currentpitch * surf_pitch);
+            if(local) last_local_pitch = surf_pitch;
+        }
+        else if(local && active_loc && !active_loc->stale && modernaudio)
+        {
+            if(fabsf(last_local_pitch - surf_pitch) > 0.02f)
+            {
+                active_loc->pitch(currentpitch * surf_pitch);
+                last_local_pitch = surf_pitch;
+            }
         }
     }
 }
@@ -387,7 +755,7 @@ location *audiomanager::updateloopsound(int sound, bool active, float vol)
     location *l = locations.find(sound, NULL, gamesounds);
     if(!l && active) l = _playsound(sound, camerareference(), SP_HIGH, 0.0f, true);
     else if(l && !active) l->drop();
-    if(l && vol != 1.0f) l->src->gain(vol);
+    if(l && !l->stale && vol != 1.0f) l->setvolume(vol);
     return l;
 }
 
@@ -530,13 +898,42 @@ location *audiomanager::_playsound(int n, const worldobjreference &r, int priori
         }
     }
 
-    location *loc = new location(n, r, priority);
+    if(n == S_FEXPLODE && camera1 && camera1->o.dist(r.currentposition()) < 36.0f)
+    {
+        g_duck_until_ms = totalmillis + 420;
+    }
+
+    int actual_snd = n;
+    if(modernaudio)
+    {
+        if(n == S_HITSOUND && g_snd_modern_hit >= 0) actual_snd = g_snd_modern_hit;
+        else if(n == S_HEADSHOT && g_snd_modern_headshot >= 0) actual_snd = g_snd_modern_headshot;
+    }
+
+    location *loc = new location(actual_snd, r, priority);
     locations.add(loc);
     if(!loc->stale)
     {
         if(offset>0) loc->offset(offset);
-        if(currentpitch!=1.0f) loc->pitch(currentpitch);
+        float p = currentpitch;
+        if(p == 1.0f) p *= modern_pitch_jitter(n);
+        if(p != 1.0f) loc->pitch(p);
         loc->play(loop);
+    }
+
+    extern int modernbots;
+    if(modernbots && bots.length() > 0 && r.type != worldobjreference::WR_CAMERA)
+    {
+        const bool is_gunfire = (n >= S_KNIFE && n <= S_ASSAULT);
+        const bool is_expl    = (n == S_FEXPLODE || n == S_GRENADEBOUNCE1 || n == S_GRENADEBOUNCE2);
+        const bool is_step    = (n == S_FOOTSTEPS || n == S_WATERFOOTSTEPS);
+        static int last_step_alert_ms = 0;
+        if(is_gunfire || is_expl || (is_step && totalmillis - last_step_alert_ms >= 140))
+        {
+            if(is_step) last_step_alert_ms = totalmillis;
+            vec spos = r.currentposition();
+            BotManager.LetBotsHear(n, &spos);
+        }
     }
 
     return loc;
@@ -549,12 +946,14 @@ void audiomanager::playsound(int n, const vec *v, int priority) { if(v) _playsou
 
 void audiomanager::playsoundname(char *s, const vec *loc, int vol)
 {
-    if(!nosound) return;
+    if(nosound || !s || !s[0]) return;
 
     if(vol <= 0) vol = 100;
     int id = findsound(s, vol, gamesounds);
     if(id < 0) id = addsound(s, vol, 0, false, gamesounds, true, 0);
-    playsound(id, loc, SP_NORMAL);
+    if(id < 0) return;
+    if(loc) playsound(id, loc, SP_NORMAL);
+    else playsound(id, SP_NORMAL);
 }
 
 void audiomanager::playsoundc(int n, physent *p, int priority)
@@ -574,7 +973,7 @@ void audiomanager::stopsound()
     if(gamemusic) gamemusic->reset();
 }
 
-VARP(heartbeat, 0, 0, 99);
+VARP(heartbeat, 0, 38, 99);
 
 // main audio update routine
 
@@ -604,9 +1003,15 @@ void audiomanager::updateaudio()
     bool tinnitus = alive && firstperson && player1->eardamagemillis>0 && lastmillis<=player1->eardamagemillis;
     location *tinnitusloc = updateloopsound(S_TINNITUS, tinnitus);
 
-    // heartbeat
+    // heartbeat & dynamic EFX suppression muffle
     bool heartbeatsound = heartbeat && alive && firstperson && !m_osok && player1->health <= heartbeat;
     updateloopsound(S_HEARTBEAT, heartbeatsound);
+
+    if(underwater || tinnitus) g_global_muffle_level = 0;
+    else if(alive && firstperson && !m_osok && player1->health <= 28) g_global_muffle_level = 1;
+    else if(alive && firstperson && !m_osok && player1->health <= 48) g_global_muffle_level = 2;
+    else if(alive && firstperson && lastmillis - player1->lastpain < 180) g_global_muffle_level = 3;
+    else g_global_muffle_level = 4;
 
     // pitch fx
     const float lowpitch = 0.65f;
@@ -615,13 +1020,14 @@ void audiomanager::updateaudio()
     {
         currentpitch = lowpitch;
         locations.forcepitch(currentpitch);
-        if(tinnitusloc) tinnitusloc->pitch(1.9f); // super high pitched tinnitus
     }
     else if(!pitchfx && currentpitch==lowpitch)
     {
         currentpitch = 1.0f;
         locations.forcepitch(currentpitch);
     }
+    if(tinnitus && tinnitusloc && !tinnitusloc->stale)
+        tinnitusloc->pitch(1.9f); // super high pitched tinnitus
 
     // update map sounds
     static int lastmapsound = 0;
@@ -653,8 +1059,17 @@ void audiomanager::updateaudio()
         lastmapsound = totalmillis;
     }
 
-    // update all sound locations
+    // update dynamic indoor/outdoor EFX reverb
+    update_dynamic_reverb();
+
+    // update all sound locations & count occluded active sources
     locations.updatelocations();
+    int occl_cnt = 0;
+    loopv(locations)
+    {
+        if(locations[i] && !locations[i]->stale && locations[i]->occlusion > 0.25f) occl_cnt++;
+    }
+    g_occluded_count = occl_cnt;
 
     // update background music
     if(gamemusic)
@@ -674,15 +1089,21 @@ void audiomanager::updateaudio()
         }
     }
 
-    // listener
-    vec o[2];
-    o[0].x = (float)(cosf(RAD*(camera1->yaw-90)));
-    o[0].y = (float)(sinf(RAD*(camera1->yaw-90)));
-    o[0].z = 0.0f;
-    o[1].x = o[1].y = 0.0f;
-    o[1].z = -1.0f;
-    alListenerfv(AL_ORIENTATION, (ALfloat *) &o);
-    alListenerfv(AL_POSITION, (ALfloat *) &camera1->o);
+    // 3D listener with orthonormal right-handed OpenAL basis (world Y negated to preserve both L/R and Up/Down HRTF)
+    const float cy = cosf(RAD * (camera1->yaw - 90.0f));
+    const float sy = sinf(RAD * (camera1->yaw - 90.0f));
+    const float cp = cosf(RAD * camera1->pitch);
+    const float sp = sinf(RAD * camera1->pitch);
+    ALfloat orient[6] = {
+         cy * cp, -sy * cp, sp,
+        -cy * sp,  sy * sp, cp
+    };
+    alListenerfv(AL_ORIENTATION, orient);
+    alListener3f(AL_POSITION, camera1->o.x, -camera1->o.y, camera1->o.z);
+    alListener3f(AL_VELOCITY,
+                 clamp(camera1->vel.x, -40.0f, 40.0f),
+                 -clamp(camera1->vel.y, -40.0f, 40.0f),
+                 clamp(camera1->vel.z, -40.0f, 40.0f));
 
     alcProcessContext(context);
 }
@@ -845,6 +1266,61 @@ void registerdefaultsounds()
         ASSERT(soundcfg[i].key == i);
         audiomgr.addsound(soundcfg[i].name, soundcfg[i].vol, -1, soundcfg[i].loop != 0, gamesounds, true, soundcfg[i].audibleradius);
     }
+    // Non-protocol modern tactical audio cues
+    g_snd_modern_hit          = audiomgr.addsound("modern/hitmarker", 92, -1, false, gamesounds, true, 0);
+    g_snd_modern_headshot     = audiomgr.addsound("modern/headshot", 100, -1, false, gamesounds, true, 0);
+    g_snd_modern_slide        = audiomgr.addsound("modern/slide", 68, -1, false, gamesounds, true, 16);
+    g_snd_modern_armor_break  = audiomgr.addsound("modern/armor_break", 86, -1, false, gamesounds, true, 0);
+    g_snd_modern_dryfire      = audiomgr.addsound("modern/dryfire", 78, -1, false, gamesounds, true, 0);
+    g_snd_modern_reload_click = audiomgr.addsound("modern/reload_click", 70, -1, false, gamesounds, true, 0);
+}
+
+void audiomgr_play_modern_hit(bool headshot, bool kill)
+{
+    if(modernaudio && g_snd_modern_hit >= 0)
+    {
+        location *loc = audiomgr._playsound(g_snd_modern_hit, camerareference(), SP_HIGHEST);
+        if(loc && !loc->stale)
+        {
+            if(kill) loc->pitch(1.12f);
+            else if(headshot) loc->pitch(1.06f);
+        }
+        if(headshot && g_snd_modern_headshot >= 0)
+            audiomgr._playsound(g_snd_modern_headshot, camerareference(), SP_HIGHEST);
+    }
+    else
+    {
+        audiomgr.playsound(S_HITSOUND, SP_HIGHEST);
+        if(headshot) audiomgr.playsound(S_HEADSHOT, SP_HIGH);
+    }
+}
+
+void audiomgr_play_modern_slide()
+{
+    if(modernaudio && g_snd_modern_slide >= 0)
+        audiomgr._playsound(g_snd_modern_slide, camerareference(), SP_HIGH);
+    else
+        audiomgr.playsound(S_CROUCH, SP_NORMAL);
+}
+
+void audiomgr_play_modern_armor_break()
+{
+    if(modernaudio && g_snd_modern_armor_break >= 0)
+        audiomgr._playsound(g_snd_modern_armor_break, camerareference(), SP_HIGHEST);
+}
+
+void audiomgr_play_modern_dryfire()
+{
+    if(modernaudio && g_snd_modern_dryfire >= 0)
+        audiomgr._playsound(g_snd_modern_dryfire, camerareference(), SP_HIGH);
+    else
+        audiomgr.playsound(S_NOAMMO, player1, SP_HIGH);
+}
+
+void audiomgr_play_modern_reload_click()
+{
+    if(modernaudio && g_snd_modern_reload_click >= 0)
+        audiomgr._playsound(g_snd_modern_reload_click, camerareference(), SP_HIGH);
 }
 
 const char *soundcategories[SC_NUM + 1] = { "PAIN", "OWNPAIN", "WEAPON", "PICKUP", "MOVEMENT", "BULLET", "OTHER", "VOICECOM", "TEAM", "PUBLIC", "FFA", "FLAGONLY", "" };

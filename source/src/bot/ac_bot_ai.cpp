@@ -10,6 +10,9 @@
 
 #include "cube.h"
 #include "bot.h"
+#include "weapon_variants.h"
+
+extern int modernbots;
 
 weaponinfo_s WeaponInfoTable[MAX_WEAPONS] =
 {
@@ -53,8 +56,20 @@ bool CACBot::ChoosePreferredWeapon()
              sWeaponScore += 5;
         }
 
-        if((flDist >= WeaponInfoTable[i].flMinDesiredDistance) &&
-            (flDist <= WeaponInfoTable[i].flMaxDesiredDistance))
+        float minDD = WeaponInfoTable[i].flMinDesiredDistance;
+        float maxDD = WeaponInfoTable[i].flMaxDesiredDistance;
+        if(modernbots)
+        {
+            if(i == GUN_SHOTGUN && weapon_variant_is_slug(m_pMyEnt, i))
+            { minDD = 6.0f; maxDD = 38.0f; }
+            else if(i == GUN_CARBINE && weapon_variant_is_iron_bolt(m_pMyEnt, i))
+            { minDD = 18.0f; maxDD = 85.0f; }
+            else if(i == GUN_SNIPER && weapon_variant_is_semi_sniper(m_pMyEnt, i))
+            { minDD = 14.0f; maxDD = 75.0f; }
+        }
+
+        if((flDist >= minDD) &&
+            (flDist <= maxDD))
         {
                 // In desired range for this weapon
             sWeaponScore += 5; // Increase score much
@@ -65,7 +80,8 @@ bool CACBot::ChoosePreferredWeapon()
                 {
                     sWeaponScore += 10; // At a close range, knife & pistol are strong with a sniper like primary weapon
                 }
-                if(WeaponInfoTable[i].eWeaponType == TYPE_MELEE && WeaponInfoTable[m_pMyEnt->primary].eWeaponType == TYPE_SHOTGUN)
+                if(WeaponInfoTable[i].eWeaponType == TYPE_MELEE && WeaponInfoTable[m_pMyEnt->primary].eWeaponType == TYPE_SHOTGUN &&
+                   !weapon_variant_is_slug(m_pMyEnt, GUN_SHOTGUN))
                 {
                     sWeaponScore -= 2; // Penalize a bit knife on close range with shotgun
                 }
@@ -79,13 +95,15 @@ bool CACBot::ChoosePreferredWeapon()
 
         if(i == GUN_GRENADE)
         {
-            sWeaponScore += 30; // Nades have high priority
+            if(flDist >= 10.0f && flDist <= 32.0f && IsVisible(m_pMyEnt->o, FORWARD, 4.0f, false, NULL, true))
+                sWeaponScore += 30; // Nades have high priority at clear mid-range
+            else
+                continue;
         }
 
         // The ideal distance would be between the Min and Max desired distance.
         // Score on the difference of the avarage of the Min and Max desired distance.
-        float flAvarage = (WeaponInfoTable[i].flMinDesiredDistance +
-                        WeaponInfoTable[i].flMaxDesiredDistance) / 2.0f;
+        float flAvarage = (minDD + maxDD) / 2.0f;
         float flIdealDiff = fabs(flDist - flAvarage);
 
         if (flIdealDiff < 0.5f) // Close to ideal distance
@@ -161,6 +179,7 @@ entity *CACBot::SearchForEnts(bool bUseWPs, float flRange, float flMaxHeight)
         vec o(e.x, e.y, S(e.x, e.y)->floor+player1->eyeheight);
 
         if (!ents[i].spawned) continue;
+        if (InUnreachableList(&e)) continue;
         if (OUTBORD(e.x, e.y)) continue;
 
         bool bInteresting = false;
@@ -339,6 +358,10 @@ bool CACBot::HeadToTargetEnt()
                 {
                     AimToVec(o);
                     return true;
+                }
+                else if (!InUnreachableList(m_pTargetEnt))
+                {
+                    m_UnreachableEnts.AddNode(new unreachable_ent_s(m_pTargetEnt, lastmillis));
                 }
             }
         }

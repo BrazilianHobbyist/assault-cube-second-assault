@@ -1,3 +1,5 @@
+#include "weapon_variants.h"
+
 VARP(nosway, 0, 0, 1);
 VARP(swayspeeddiv, 1, 105, 1000);
 VARP(swaymovediv, 1, 200, 1000);
@@ -25,7 +27,7 @@ struct weaponmove
             float k = pow(0.7f, (lastmillis-lastsway)/10.0f);
             swaydir.mul(k);
             vec dv(p->vel);
-            dv.mul((1-k)/max(p->vel.magnitude(), p->maxspeed));
+            dv.mul((1-k)/max(1.0f, max(p->vel.magnitude(), p->maxspeed)));
             dv.x *= 1.5f;
             dv.y *= 1.5f;
             dv.z *= 0.4f;
@@ -40,16 +42,16 @@ struct weaponmove
         {
             anim = ANIM_GUN_RELOAD;
             basetime = p->weaponchanging;
-            float progress = clamp((lastmillis - p->weaponchanging)/(float)weapon::weaponchangetime, 0.0f, 1.0f);
-            k_rot = -90*sinf(progress*PI);
+            float progress = clamp((lastmillis - p->weaponchanging)/float(max(1, int(weapon::weaponchangetime * (p == player1 ? gunplay_weapon_switch_scale() : 1.0f)))), 0.0f, 1.0f);
+            k_rot = (p == player1 && gunplay_is_enabled()) ? -6.0f*sinf(progress*PI) : -90*sinf(progress*PI);
         }
         else if(p->weaponsel->reloading)
         {
             anim = ANIM_GUN_RELOAD;
             basetime = p->weaponsel->reloading;
-            float reloadtime = (float)p->weaponsel->info.reloadtime,
+            float reloadtime = (float)weapon_variant_reload(p, p->weaponsel->type),
                   progress = clamp((lastmillis - p->weaponsel->reloading)/reloadtime, 0.0f, clamp(1.0f - (p->lastaction + p->weaponsel->gunwait - lastmillis)/reloadtime, 0.5f, 1.0f));
-            k_rot = -90*sinf(progress*PI);
+            k_rot = (p == player1 && gunplay_is_enabled()) ? 0.0f : -90*sinf(progress*PI);
         }
         else
         {
@@ -57,7 +59,7 @@ struct weaponmove
             basetime = lastaction;
 
             int timediff = lastmillis-lastaction,
-                animtime = min(p->weaponsel->gunwait, (int)p->weaponsel->info.attackdelay);
+                animtime = max(1, min(p->weaponsel->gunwait, weapon_variant_delay(p, p->weaponsel->type)));
             vec sway = aimdir;
             float progress = 0.0f;
             float k_back = 0.0f;
@@ -73,11 +75,12 @@ struct weaponmove
 
             if(p->weaponsel->info.mdl_kick_rot || p->weaponsel->info.mdl_kick_back)
             {
-                k_rot = p->weaponsel->info.mdl_kick_rot*kick;
-                k_back = p->weaponsel->info.mdl_kick_back*kick/10;
+                float ads_damp = (p == player1 && gunplay_is_enabled()) ? (1.0f - 0.55f * gunplay_ads_alpha()) : 1.0f;
+                k_rot = p->weaponsel->info.mdl_kick_rot*kick*ads_damp;
+                k_back = p->weaponsel->info.mdl_kick_back*kick/10*ads_damp;
             }
 
-            if(nosway) sway.x = sway.y = sway.z = 0;
+            if(nosway || (p == player1 && gunplay_is_enabled())) sway.x = sway.y = sway.z = 0;
             else
             {
                 float swayspeed = sinf((float)swaymillis/swayspeeddiv)/(swaymovediv/10.0f);
@@ -118,5 +121,8 @@ void preload_hudguns()
         defformatstring(path)("weapons/%s", guns[i].modelname);
         loadmodel(path);
     }
+    weapon_variants_preload_models();
+    extern void gltf_viewmodel_preload();
+    gltf_viewmodel_preload();
 }
 

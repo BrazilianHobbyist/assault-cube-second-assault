@@ -284,9 +284,28 @@ public:
     {
         switch(type)
         {
+#ifndef STANDALONE
+            case I_CLIPS:
+            {
+                extern int weapon_variant_ammo_max(int gun);
+                int g = akimbo && ammo[GUN_AKIMBO] < weapon_variant_ammo_max(GUN_AKIMBO) ? GUN_AKIMBO : GUN_PISTOL;
+                return ammo[g] < weapon_variant_ammo_max(g);
+            }
+            case I_AMMO:
+            {
+                extern int weapon_variant_ammo_max(int gun);
+                return ammo[primary] < weapon_variant_ammo_max(primary);
+            }
+            case I_GRENADE:
+            {
+                extern int weapon_variant_ammo_max(int gun);
+                return mag[GUN_GRENADE] < weapon_variant_ammo_max(GUN_GRENADE);
+            }
+#else
             case I_CLIPS: return ammo[akimbo && ammo[GUN_AKIMBO]<ammostats[GUN_AKIMBO].max ? GUN_AKIMBO : GUN_PISTOL]<ammostats[akimbo && ammo[GUN_AKIMBO]<ammostats[GUN_AKIMBO].max ? GUN_AKIMBO : GUN_PISTOL].max;
             case I_AMMO: return ammo[primary]<ammostats[primary].max;
             case I_GRENADE: return mag[GUN_GRENADE]<ammostats[GUN_GRENADE].max;
+#endif
             case I_HEALTH: return health<powerupstats[type-I_HEALTH].max;
             case I_HELMET:
             case I_ARMOUR: return armour<powerupstats[type-I_HEALTH].max;
@@ -305,20 +324,55 @@ public:
     {
         switch(type)
         {
+#ifndef STANDALONE
+            case I_CLIPS:
+            {
+                extern int weapon_variant_ammo_add(int gun);
+                extern int weapon_variant_ammo_max(int gun);
+                ammo[GUN_PISTOL] = min(ammo[GUN_PISTOL] + weapon_variant_ammo_add(GUN_PISTOL), weapon_variant_ammo_max(GUN_PISTOL));
+                ammo[GUN_AKIMBO] = min(ammo[GUN_AKIMBO] + weapon_variant_ammo_add(GUN_AKIMBO), weapon_variant_ammo_max(GUN_AKIMBO));
+                break;
+            }
+            case I_AMMO:
+            {
+                extern int weapon_variant_ammo_add(int gun);
+                extern int weapon_variant_ammo_max(int gun);
+                ammo[primary] = min(ammo[primary] + weapon_variant_ammo_add(primary), weapon_variant_ammo_max(primary));
+                break;
+            }
+            case I_GRENADE:
+            {
+                extern int weapon_variant_ammo_add(int gun);
+                extern int weapon_variant_ammo_max(int gun);
+                mag[GUN_GRENADE] = min(mag[GUN_GRENADE] + weapon_variant_ammo_add(GUN_GRENADE), weapon_variant_ammo_max(GUN_GRENADE));
+                break;
+            }
+#else
             case I_CLIPS:
                 additem(ammostats[GUN_PISTOL], ammo[GUN_PISTOL]);
                 additem(ammostats[GUN_AKIMBO], ammo[GUN_AKIMBO]);
                 break;
             case I_AMMO: additem(ammostats[primary], ammo[primary]); break;
             case I_GRENADE: additem(ammostats[GUN_GRENADE], mag[GUN_GRENADE]); break;
+#endif
             case I_HEALTH: additem(powerupstats[type-I_HEALTH], health); break;
             case I_HELMET:
             case I_ARMOUR:
                 additem(powerupstats[type-I_HEALTH], armour); break;
             case I_AKIMBO:
                 akimbo = true;
+#ifndef STANDALONE
+                {
+                    extern int weapon_variant_effective_magsize(int gun);
+                    extern int weapon_variant_ammo_add(int gun);
+                    extern int weapon_variant_ammo_max(int gun);
+                    mag[GUN_AKIMBO] = weapon_variant_effective_magsize(GUN_AKIMBO);
+                    ammo[GUN_AKIMBO] = min(ammo[GUN_AKIMBO] + weapon_variant_ammo_add(GUN_AKIMBO), weapon_variant_ammo_max(GUN_AKIMBO));
+                }
+#else
                 mag[GUN_AKIMBO] = guns[GUN_AKIMBO].magsize;
                 additem(ammostats[GUN_AKIMBO], ammo[GUN_AKIMBO]);
+#endif
                 break;
         }
     }
@@ -393,7 +447,13 @@ public:
         //ra - reduced armor
         //rd - reduced damage
         int ra = (int) (ad * damage/100.0f);
-        int rd = ra-(ra*(gi.piercing/100.0f)); //Who cares about rounding errors anyways?
+#ifndef STANDALONE
+        extern int weapon_variant_effective_piercing(int gun);
+        int eff_pierce = weapon_variant_effective_piercing(gun);
+#else
+        int eff_pierce = gi.piercing;
+#endif
+        int rd = ra-(ra*(eff_pierce/100.0f)); //Who cares about rounding errors anyways?
 
         armour -= ra;
         damage -= rd;
@@ -461,6 +521,7 @@ public:
         radius = 1.1f;
         maxspeed = 16.0f;
         skin_noteam = skin_cla = skin_rvsf = NULL;
+        loopi(NUMGUNS) weapons[i] = NULL;
         loopi(2) nextskin[i] = 0;
         respawn();
     }
@@ -513,7 +574,7 @@ public:
         lastattackweapon = NULL;
         attacking = false;
         extern int lastmillis;
-        weaponchanging = lastmillis - weapons[gunselect]->weaponchangetime/2; // 2011jan16:ft: for a little no-shoot after spawn
+        weaponchanging = weapons[gunselect] ? (lastmillis - weapons[gunselect]->weaponchangetime/2) : 0; // 2011jan16:ft: for a little no-shoot after spawn
         resetspec();
         eardamagemillis = 0;
         eyeheight = maxeyeheight;
@@ -530,7 +591,9 @@ public:
     void spawnstate(int gamemode)
     {
         playerstate::spawnstate(gamemode);
-        prevweaponsel = weaponsel = weapons[gunselect];
+        extern void weapon_variants_apply_spawn(playerent *d, int gamemode);
+        weapon_variants_apply_spawn(this, gamemode);
+        prevweaponsel = weaponsel = nextweaponsel = weapons[gunselect];
         primweap = weapons[primary];
         nextprimweap = weapons[nextprimary];
         curskin = nextskin[team_base(team)];
@@ -651,6 +714,10 @@ public:
     bool local;
     int nadestate;
     float distsincebounce;
+    bool impact_mode;
+    float custom_radius;
+    int custom_damage;
+    int thrown_millis;
     grenadeent(playerent *owner, int millis = 0);
     ~grenadeent();
     void activate(const vec &from, const vec &to);

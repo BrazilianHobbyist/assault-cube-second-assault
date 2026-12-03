@@ -268,6 +268,29 @@ struct gmenu
     int headeritems();
 };
 
+struct ModernMenuItemInfo
+{
+    int type;
+    const char *text;
+    const char *desc;
+    const char *value_str;
+    bool has_action;
+    bool greyedout;
+    bool checked;
+    bool is_radio;
+    bool hide_input;
+    bool key_capturing;
+    int slider_min, slider_max, slider_step, slider_val;
+    int input_max;
+};
+extern bool modern_gmenu_inspect_item(mitem *it, ModernMenuItemInfo &out);
+extern void modern_gmenu_activate_item(gmenu *m, int idx);
+extern void modern_gmenu_set_slider(gmenu *m, int idx, int new_val);
+extern void modern_gmenu_set_text(gmenu *m, int idx, const char *new_text);
+extern bool modern_gmenu_has_back();
+extern void modern_gmenu_go_back();
+extern bool modern_gmenu_key_capturing();
+
 struct mline { string name, cmd; };
 
 // serverbrowser
@@ -845,8 +868,10 @@ extern void particle_trail(int type, int fade, const vec &from, const vec &to);
 extern void particle_emit(int type, int *args, int basetime, int seed, const vec &p);
 extern void particle_fireball(int type, const vec &o);
 extern void addshotline(dynent *d, const vec &from, const vec &to);
-extern bool addbullethole(dynent *d, const vec &from, const vec &to, float radius = 1, bool noisy = true);
+extern bool addbullethole(dynent *d, const vec &from, const vec &to, float radius = 1, bool noisy = true, vec *out_pos = NULL, vec *out_normal = NULL);
 extern bool addscorchmark(vec &o, float radius = 7);
+extern void particle_impact_fx(const vec &pos, const vec &normal, bool underwater);
+extern void addshellcasing(int weapon_type);
 extern void render_particles(int time, int typemask = ~0);
 extern const char *particletypenames[MAXPARTYPES + 1];
 
@@ -889,6 +914,7 @@ extern void fixcamerarange(physent *cam = camera1);
 extern void updatecrouch(playerent *p, bool on);
 extern bool objcollide(physent *d, const vec &objpos, float objrad, float objheight);
 extern bool collide(physent *d, bool spawn = false, float drop = 0, float rise = 0);
+extern bool bot_probe_clear(physent *d, const vec &probe_pos, bool check_players = true);
 extern void attack(bool on);
 
 // rendermodel

@@ -1,9 +1,21 @@
 // rendergl.cpp: core opengl rendering stuff
 
 #include "cube.h"
+#include "perf.h"
+#include "gunplay.h"
+#include "postfx.h"
+#include "world_shader.h"
+#include "gltf_viewmodel.h"
 #include "bot/bot.h"
 
-bool hasTE = false, hasMT = false, hasMDA = false, hasDRE = false, hasstencil = false, hasST2 = false, hasSTW = false, hasSTS = false, hasAF;
+bool hasTE = false, hasMT = false, hasMDA = false, hasDRE = false, hasVBO = false, hasstencil = false, hasST2 = false, hasSTW = false, hasSTS = false, hasAF;
+
+// GL_ARB_vertex_buffer_object / GL 1.5
+PFNGLGENBUFFERSPROC    glGenBuffers_    = NULL;
+PFNGLDELETEBUFFERSPROC glDeleteBuffers_ = NULL;
+PFNGLBINDBUFFERPROC    glBindBuffer_    = NULL;
+PFNGLBUFFERDATAPROC    glBufferData_    = NULL;
+PFNGLBUFFERSUBDATAPROC glBufferSubData_ = NULL;
 
 // GL_ARB_multitexture
 PFNGLACTIVETEXTUREARBPROC       glActiveTexture_   = NULL;
@@ -51,6 +63,10 @@ VAR(ati_mda_bug, 0, 0, 1);
 
 void gl_checkextensions()
 {
+    if(!glGetString && !gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress))
+        fatal("Failed to initialize GLAD OpenGL loader");
+    clientlogf("GLAD: OpenGL %d.%d", GLVersion.major, GLVersion.minor);
+
     const char *vendor = (const char *)glGetString(GL_VENDOR);
     const char *exts = (const char *)glGetString(GL_EXTENSIONS);
     const char *renderer = (const char *)glGetString(GL_RENDERER);
@@ -83,6 +99,24 @@ void gl_checkextensions()
     {
         glDrawRangeElements_ = (PFNGLDRAWRANGEELEMENTSEXTPROC)getprocaddress("glDrawRangeElementsEXT");
         hasDRE = true;
+    }
+
+    if(hasext(exts, "GL_ARB_vertex_buffer_object") || strtol(version, NULL, 10) >= 2)
+    {
+        glGenBuffers_    = (PFNGLGENBUFFERSPROC)   getprocaddress("glGenBuffers");
+        glDeleteBuffers_ = (PFNGLDELETEBUFFERSPROC)getprocaddress("glDeleteBuffers");
+        glBindBuffer_    = (PFNGLBINDBUFFERPROC)   getprocaddress("glBindBuffer");
+        glBufferData_    = (PFNGLBUFFERDATAPROC)   getprocaddress("glBufferData");
+        glBufferSubData_ = (PFNGLBUFFERSUBDATAPROC)getprocaddress("glBufferSubData");
+        if(!glGenBuffers_)
+        {
+            glGenBuffers_    = (PFNGLGENBUFFERSPROC)   getprocaddress("glGenBuffersARB");
+            glDeleteBuffers_ = (PFNGLDELETEBUFFERSPROC)getprocaddress("glDeleteBuffersARB");
+            glBindBuffer_    = (PFNGLBINDBUFFERPROC)   getprocaddress("glBindBufferARB");
+            glBufferData_    = (PFNGLBUFFERDATAPROC)   getprocaddress("glBufferDataARB");
+            glBufferSubData_ = (PFNGLBUFFERSUBDATAPROC)getprocaddress("glBufferSubDataARB");
+        }
+        hasVBO = glGenBuffers_ && glDeleteBuffers_ && glBindBuffer_ && glBufferData_ && glBufferSubData_;
     }
 
     if(hasext(exts, "GL_EXT_stencil_two_side"))
@@ -480,11 +514,12 @@ void fovchanged()
 
 float dynfov()
 {
-    bool isscoped = player1->weaponsel->type == GUN_SNIPER && ((sniperrifle *)player1->weaponsel)->scoped;
+    bool isscoped = player1->weaponsel && player1->weaponsel->type == GUN_SNIPER && ((sniperrifle *)player1->weaponsel)->scoped;
     bool useremote = spectfovremote && camera1 != player1 && camera1->type == ENT_PLAYER && ((playerent *)camera1)->ffov && ((playerent *)camera1)->scopefov;
     if(camera1 != player1 && camera1->type < ENT_CAMERA) isscoped = ((playerent *)camera1)->scoping;
     if(isscoped) return (float) (useremote ? ((playerent *)camera1)->scopefov : scopefov);
     else if(player1->isspectating()) return (float)(useremote ? ((playerent *)camera1)->ffov : spectfov);
+    else if(camera1 == player1 && gunplay_is_enabled()) return gunplay_effective_fov(fov, float(scopefov), player1->weaponsel && player1->weaponsel->type == GUN_SNIPER);
     else return (float)fov;
 }
 
@@ -592,19 +627,28 @@ void recomputecamera()
     }
 }
 
+extern glmatrixf mvmatrix, projmatrix;
+
 void transplayer()
 {
-    glLoadIdentity();
+    float kp = 0.0f, ky = 0.0f, kr = 0.0f;
+    if(camera1 == player1) gunplay_consume_camera_kick(kp, ky, kr);
 
-    glRotatef(camera1->roll, 0, 0, 1);
-    glRotatef(camera1->pitch, -1, 0, 0);
-    glRotatef(camera1->yaw, 0, 1, 0);
+    mvmatrix.identity();
+    mvmatrix.rotate_around_z((camera1->roll + kr) * RAD);
+    mvmatrix.rotate_around_x(-(camera1->pitch + kp) * RAD);
+    mvmatrix.rotate_around_y((camera1->yaw + ky) * RAD);
+    mvmatrix.rotate_around_x(-90.0f * RAD);
+    mvmatrix.scale(1.0f, -1.0f, 1.0f);
 
-    // move from RH to Z-up LH quake style worldspace
-    glRotatef(-90, 1, 0, 0);
-    glScalef(1, -1, 1);
+    const float cam_z_smooth = (camera1 == player1) ? gunplay_camera_z_offset() : 0.0f;
+    const float tx = -camera1->o.x, ty = -camera1->o.y, tz = -(camera1->o.z + cam_z_smooth);
+    mvmatrix[12] += mvmatrix[0]*tx + mvmatrix[4]*ty + mvmatrix[8]*tz;
+    mvmatrix[13] += mvmatrix[1]*tx + mvmatrix[5]*ty + mvmatrix[9]*tz;
+    mvmatrix[14] += mvmatrix[2]*tx + mvmatrix[6]*ty + mvmatrix[10]*tz;
+    mvmatrix[15] += mvmatrix[3]*tx + mvmatrix[7]*ty + mvmatrix[11]*tz;
 
-    glTranslatef(-camera1->o.x, -camera1->o.y, -camera1->o.z);
+    glLoadMatrixf(mvmatrix.v);
 }
 
 glmatrixf clipmatrix;
@@ -891,6 +935,13 @@ void drawminimap(int w, int h)
 
 void cleanupgl()
 {
+    gltf_viewmodel_shutdown();
+    world_shader_shutdown();
+    postfx_shutdown();
+    extern void cleanupstrips();
+    extern void cleanuptextvbo();
+    cleanupstrips();
+    cleanuptextvbo();
     if(reflecttex) glDeleteTextures(1, &reflecttex);
     if(refracttex) glDeleteTextures(1, &refracttex);
     if(minimaptex) glDeleteTextures(1, &minimaptex);
@@ -941,10 +992,14 @@ void sethudgunperspective(bool on)
     glLoadIdentity();
     if(on)
     {
-        glScalef(1, 1, 0.5f); // fix hudugns colliding with map geometry
-        setperspective(75.0f, aspect, 0.3f, farplane); // y fov fixed at 75 degrees
+        glDepthRange(0.0, 0.08); // Keep viewmodel (MD3 + glTF) cleanly separated from world depth
+        setperspective(gunplay_viewmodel_fov(), aspect, gunplay_is_enabled() ? 0.05f : 0.12f, farplane);
     }
-    else setperspective(fovy, aspect, 0.15f, farplane);
+    else
+    {
+        glDepthRange(0.0, 1.0);
+        setperspective(fovy, aspect, 0.05f, farplane);
+    }
     glMatrixMode(GL_MODELVIEW);
 }
 
@@ -975,10 +1030,43 @@ float cursordepth = 0.9f;
 glmatrixf mvmatrix, projmatrix, mvpmatrix, invmvmatrix, invmvpmatrix;
 vec worldpos, camdir, camup, camright;
 
+VARP(cpumatrices, 0, 1, 1);
+
 void readmatrices()
 {
-    glGetFloatv(GL_MODELVIEW_MATRIX, mvmatrix.v);
-    glGetFloatv(GL_PROJECTION_MATRIX, projmatrix.v);
+    if(cpumatrices)
+    {
+        memset(projmatrix.v, 0, sizeof(projmatrix.v));
+        if(player1->isspectating() && player1->spectatemode == SM_OVERVIEW)
+        {
+            int gdim = max(clmapdims.xspan, clmapdims.yspan);
+            if(!gdim) gdim = ssize/2;
+            const float orthd = float(2 + gdim/2);
+            const float zfar = float((clmapdims.maxceil - clmapdims.minfloor) + 2);
+            projmatrix[0]  = 1.0f / orthd;
+            projmatrix[5]  = 1.0f / orthd;
+            projmatrix[10] = -2.0f / zfar;
+            projmatrix[14] = -1.0f;
+            projmatrix[15] = 1.0f;
+        }
+        else
+        {
+            const float nearplane = 0.05f;
+            const float farp = float(farplane);
+            const float ydist = nearplane * tanf(fovy * 0.5f * RAD);
+            const float xdist = ydist * aspect;
+            projmatrix[0]  = nearplane / xdist;
+            projmatrix[5]  = nearplane / ydist;
+            projmatrix[10] = -(farp + nearplane) / (farp - nearplane);
+            projmatrix[11] = -1.0f;
+            projmatrix[14] = -(2.0f * farp * nearplane) / (farp - nearplane);
+        }
+    }
+    else
+    {
+        glGetFloatv(GL_MODELVIEW_MATRIX, mvmatrix.v);
+        glGetFloatv(GL_PROJECTION_MATRIX, projmatrix.v);
+    }
     camright = vec(mvmatrix[0], mvmatrix[4], mvmatrix[8]);
     camup = vec(mvmatrix[1], mvmatrix[5], mvmatrix[9]);
     camdir = vec(-mvmatrix[2], -mvmatrix[6], -mvmatrix[10]);
@@ -1001,8 +1089,18 @@ float depthcorrect(float d)
 // also hits map entities which is unwanted.
 // could be replaced by a more acurate version of monster.cpp los() if needed
 
+VARP(fastreaddepth, 0, 1, 1);
+
 void readdepth(int w, int h, vec &pos)
 {
+    if(fastreaddepth)
+    {
+        vec farpos = vec(camdir).mul(float(farplane)).add(camera1->o);
+        pos = farpos;
+        intersectgeometry(camera1->o, pos);
+        cursordepth = (pos.dist(camera1->o) >= float(farplane) - 0.5f) ? 1.0f : 0.5f;
+        return;
+    }
     glReadPixels(w/2, h/2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &cursordepth);
     vec screen(0, 0, depthcorrect(cursordepth)*2 - 1);
     vec4 world;
@@ -1022,123 +1120,164 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     effective_stencilshadow = mapoverride_nostencilshadows && !ignoreoverride_nostencilshadows ? 0 : stencilshadow;
     bool effective_waterreflect = waterreflect && !editmode && (!mapoverride_nowaterreflect || ignoreoverride_nowaterreflect);
 
-    dodynlights();
-    drawminimap(w, h);
+    {
+        ScopedPerfStage perf_setup(PERF_STAGE_R_SETUP);
+        dodynlights();
+        drawminimap(w, h);
 
-    recomputecamera();
+        recomputecamera();
 
-    aspect = float(w)/h;
-    fovy = 2*atan2(tan(float(dynfov())/2*RAD), aspect)/RAD;
+        aspect = float(w)/h;
+        fovy = 2*atan2(tan(float(dynfov())/2*RAD), aspect)/RAD;
+
+        float hf = waterlevel - 0.3f;
+        bool underwater = camera1->o.z<hf;
+
+        glFogi(GL_FOG_START, (fog+64)/8);
+        glFogi(GL_FOG_END, fog);
+        float fogc[4] = { (fogcolour>>16)/256.0f, ((fogcolour>>8)&255)/256.0f, (fogcolour&255)/256.0f, 1.0f },
+              wfogc[4] = { hdr.watercolor[0]/255.0f, hdr.watercolor[1]/255.0f, hdr.watercolor[2]/255.0f, 1.0f };
+        glFogfv(GL_FOG_COLOR, fogc);
+        glClearColor(fogc[0], fogc[1], fogc[2], 1.0f);
+
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+
+        if(underwater)
+        {
+            fovy += sinf(lastmillis/1000.0f)*2.0f;
+            aspect += sinf(lastmillis/1000.0f+PI)*0.1f;
+            glFogfv(GL_FOG_COLOR, wfogc);
+            glFogi(GL_FOG_START, 0);
+            glFogi(GL_FOG_END, (fog+96)/8);
+        }
+
+        farplane = fog*5/2;
+        setperspective(fovy, aspect, 0.05f, farplane);
+        glMatrixMode(GL_MODELVIEW);
+
+        transplayer();
+        readmatrices();
+
+        if(!underwater && effective_waterreflect)
+        {
+            extern int wx1;
+            if(wx1>=0)
+            {
+                if(reflectscissor) calcwaterscissor();
+                drawreflection(hf, w, h, changelod, false);
+                if(waterrefract) drawreflection(hf, w, h, changelod, true);
+            }
+        }
+
+        postfx_begin_scene(w, h);
+
+        if(effective_stencilshadow && hasstencil && stencilbits >= 8) glClearStencil((hasSTS || hasST2) && !hasSTW ? 128 : 0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (effective_stencilshadow && hasstencil && stencilbits >= 8 ? GL_STENCIL_BUFFER_BIT : 0));
+    }
 
     float hf = waterlevel - 0.3f;
     bool underwater = camera1->o.z<hf;
 
-    glFogi(GL_FOG_START, (fog+64)/8);
-    glFogi(GL_FOG_END, fog);
-    float fogc[4] = { (fogcolour>>16)/256.0f, ((fogcolour>>8)&255)/256.0f, (fogcolour&255)/256.0f, 1.0f },
-          wfogc[4] = { hdr.watercolor[0]/255.0f, hdr.watercolor[1]/255.0f, hdr.watercolor[2]/255.0f, 1.0f };
-    glFogfv(GL_FOG_COLOR, fogc);
-    glClearColor(fogc[0], fogc[1], fogc[2], 1.0f);
-
-    glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-
-    if(underwater)
-    {
-        fovy += sinf(lastmillis/1000.0f)*2.0f;
-        aspect += sinf(lastmillis/1000.0f+PI)*0.1f;
-        glFogfv(GL_FOG_COLOR, wfogc);
-        glFogi(GL_FOG_START, 0);
-        glFogi(GL_FOG_END, (fog+96)/8);
-    }
-
-    farplane = fog*5/2;
-    setperspective(fovy, aspect, 0.15f, farplane);
-    glMatrixMode(GL_MODELVIEW);
-
-    transplayer();
-    readmatrices();
-
-    if(!underwater && effective_waterreflect)
-    {
-        extern int wx1;
-        if(wx1>=0)
-        {
-            if(reflectscissor) calcwaterscissor();
-            drawreflection(hf, w, h, changelod, false);
-            if(waterrefract) drawreflection(hf, w, h, changelod, true);
-        }
-    }
-
-    if(effective_stencilshadow && hasstencil && stencilbits >= 8) glClearStencil((hasSTS || hasST2) && !hasSTW ? 128 : 0);
-    glClear((outsidemap(camera1) ? GL_COLOR_BUFFER_BIT : 0) | GL_DEPTH_BUFFER_BIT | (effective_stencilshadow && hasstencil && stencilbits >= 8 ? GL_STENCIL_BUFFER_BIT : 0));
-
     glEnable(GL_TEXTURE_2D);
 
-    resetcubes();
+    {
+        ScopedPerfStage perf_world_r(PERF_STAGE_R_WORLD);
+        resetcubes();
 
-    render_world(camera1->o.x, camera1->o.y, camera1->o.z, changelod,
-            (int)camera1->yaw, (int)camera1->pitch, dynfov(), fovy, w, h);
+        render_world(camera1->o.x, camera1->o.y, camera1->o.z, changelod,
+                (int)camera1->yaw, (int)camera1->pitch, dynfov(), fovy, w, h);
 
-    setupstrips();
+        setupstrips();
 
-    renderstripssky();
+        renderstripssky();
 
-    glLoadIdentity();
-    glRotatef(camera1->pitch, -1, 0, 0);
-    glRotatef(camera1->yaw,   0, 1, 0);
-    glRotatef(90, 1, 0, 0);
-    glColor3f(1, 1, 1);
-    glDisable(GL_FOG);
-    glDepthFunc(GL_GREATER);
-    draw_envbox(fog*4/3);
-    glDepthFunc(GL_LESS);
-    fixresizedscreen();
-    glEnable(GL_FOG);
+        glLoadIdentity();
+        {
+            float kp = 0.0f, ky = 0.0f, kr = 0.0f;
+            if(camera1 == player1) gunplay_consume_camera_kick(kp, ky, kr);
+            glRotatef(camera1->roll + kr, 0, 0, 1);
+            glRotatef(camera1->pitch + kp, -1, 0, 0);
+            glRotatef(camera1->yaw + ky,   0, 1, 0);
+        }
+        glRotatef(90, 1, 0, 0);
+        glColor3f(1, 1, 1);
+        glDisable(GL_FOG);
+        glDepthFunc(GL_GREATER);
+        draw_envbox(fog*4/3);
+        glDepthFunc(GL_LESS);
+        fixresizedscreen();
+        glEnable(GL_FOG);
 
-    transplayer();
+        transplayer();
 
-    setuptmu(0, "T * P x 2");
+        setuptmu(0, "T * P x 2");
 
-    renderstrips();
+        {
+            const float ws_fog_s = underwater ? 0.0f : float((fog + 64) / 8);
+            const float ws_fog_e = underwater ? float((fog + 96) / 8) : float(fog);
+            const float ws_fog_r = underwater ? (hdr.watercolor[0] / 255.0f) : ((fogcolour >> 16) / 256.0f);
+            const float ws_fog_g = underwater ? (hdr.watercolor[1] / 255.0f) : (((fogcolour >> 8) & 255) / 256.0f);
+            const float ws_fog_b = underwater ? (hdr.watercolor[2] / 255.0f) : ((fogcolour & 255) / 256.0f);
+            world_shader_begin_frame(mvmatrix.v, ws_fog_s, ws_fog_e, ws_fog_r, ws_fog_g, ws_fog_b);
+        }
 
+        const bool ws_world = (!minimap && !reflecting && !refracting) ? world_shader_begin_world() : false;
+        renderstrips();
+        if(ws_world) world_shader_end();
+    }
 
     xtraverts = 0;
 
-    startmodelbatches();
-    rendermapmodels();
-    endmodelbatches();
+    {
+        ScopedPerfStage perf_models(PERF_STAGE_R_MODELS);
+        startmodelbatches();
+        rendermapmodels();
+        endmodelbatches();
 
-    if(effective_stencilshadow && hasstencil && stencilbits >= 8) drawstencilshadows();
+        if(effective_stencilshadow && hasstencil && stencilbits >= 8) drawstencilshadows();
 
-    startmodelbatches();
-    rendereditentities();
-    endmodelbatches();
+        startmodelbatches();
+        rendereditentities();
+        endmodelbatches();
+    }
 
-    readdepth(w, h, worldpos);
+    {
+        ScopedPerfStage perf_depth(PERF_STAGE_READDEPTH);
+        readdepth(w, h, worldpos);
+    }
 
-    startmodelbatches();
-    renderclients();
-    endmodelbatches();
+    {
+        ScopedPerfStage perf_models2(PERF_STAGE_R_MODELS);
+        world_shader_set_character_pass(true);
+        startmodelbatches();
+        renderclients();
+        endmodelbatches();
+        world_shader_set_character_pass(false);
 
-    startmodelbatches();
-    renderentities();
-    renderbounceents();
-    endmodelbatches();
+        startmodelbatches();
+        renderentities();
+        renderbounceents();
+        endmodelbatches();
 
-    WaypointClass.Think();// Rick: Need to do here because of drawing the waypoints
-    
-    drawhudgun();
+        WaypointClass.Think();// Rick: Need to do here because of drawing the waypoints
+
+        drawhudgun();
+    }
 
     resettmu(0);
 
     glDisable(GL_CULL_FACE);
 
-    render_particles(curtime, PT_DECAL_MASK);
+    int nquads = 0;
+    {
+        ScopedPerfStage perf_fx(PERF_STAGE_R_WATER_FX);
+        render_particles(curtime, PT_DECAL_MASK);
 
-    int nquads = renderwater(hf, !effective_waterreflect || underwater ? 0 : reflecttex, !effective_waterreflect || !waterrefract || underwater ? 0 : refracttex);
+        nquads = renderwater(hf, !effective_waterreflect || underwater ? 0 : reflecttex, !effective_waterreflect || !waterrefract || underwater ? 0 : refracttex);
 
-    render_particles(curtime, ~PT_DECAL_MASK);
+        render_particles(curtime, ~PT_DECAL_MASK);
+    }
 
     glDisable(GL_FOG);
     glDisable(GL_TEXTURE_2D);
@@ -1157,8 +1296,40 @@ void gl_drawframe(int w, int h, float changelod, float curfps, int elapsed)
     extern vector<int> tagclipcubes;
     tagclipcubes.setsize(0);
 
+    if(postfx_is_active())
+    {
+        ScopedPerfStage perf_postfx(PERF_STAGE_R_POSTFX);
+        playerent *vp = camera1->type < ENT_CAMERA ? (playerent *)camera1 : player1;
+        float low_hp = 0.0f, dmg_pulse = 0.0f;
+        if(vp && vp->state == CS_ALIVE)
+        {
+            low_hp = gunplay_low_health_alpha(vp->health, lastmillis);
+            int dt_pain = lastmillis - vp->lastpain;
+            if(dt_pain >= 0 && dt_pain < 280)
+                dmg_pulse = (1.0f - float(dt_pain) / 280.0f) * 0.85f;
+        }
+        PostFXParams pfx = {};
+        pfx.ads_alpha    = gunplay_ads_alpha();
+        pfx.sprint_alpha = gunplay_sprint_alpha();
+        pfx.slide_alpha  = gunplay_slide_alpha();
+        pfx.low_hp_alpha = low_hp;
+        pfx.damage_pulse = dmg_pulse;
+        pfx.time_seconds = float(totalmillis) * 0.001f;
+        pfx.underwater   = underwater;
+        pfx.near_plane   = 0.05f;
+        pfx.far_plane    = farplane;
+        pfx.fog_dist     = float(fog);
+        pfx.fog_r        = float((fogcolour >> 16) & 0xFF) / 255.0f;
+        pfx.fog_g        = float((fogcolour >> 8) & 0xFF) / 255.0f;
+        pfx.fog_b        = float(fogcolour & 0xFF) / 255.0f;
+        postfx_end_scene_and_compose(w, h, pfx);
+    }
+
     extern vector<vertex> verts;
-    gl_drawhud(w, h, int(curfps + 0.5f), nquads, verts.length(), underwater, elapsed);
+    {
+        ScopedPerfStage perf_hud(PERF_STAGE_R_HUD);
+        gl_drawhud(w, h, int(curfps + 0.5f), nquads, verts.length(), underwater, elapsed);
+    }
 
     glEnable(GL_CULL_FACE);
     glEnable(GL_FOG);

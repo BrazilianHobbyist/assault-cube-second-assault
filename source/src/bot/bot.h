@@ -173,7 +173,7 @@ public:
      int m_iCheckEnvDelay;
      int m_iLastJumpPad;
      vec m_vPrevOrigin;
-     float m_iStuckCheckDelay;
+     int m_iStuckCheckDelay;
      bool m_bStuck;
      int m_iStuckTime;
      int m_iStrafeTime;
@@ -185,14 +185,44 @@ public:
      TPriorList<waypoint_s *, float> m_AStarOpenList[2];
      TLinkedList<waypoint_s *> m_AStarClosedList[2];
      vec m_vWaterGoal; // Place to go to when underwater
+     vec m_vStuckAnchor;
+     int m_iStuckAnchorTime;
+     vec m_vMacroAnchor;
+     int m_iMacroAnchorTime;
+     int m_iStuckLevel;
+     int m_iUnstickUntil;
+     int m_iUnstickDir;
+     float m_fUnstickYaw;
+     int m_iTotalUnsticks;
+     float m_fTotalDistMoved;
+     int m_iCombatCrouchUntil;
+     int m_iSteerDir;
+     int m_iSteerUntil;
+
+     // Plano 4: Tactical Perception, Cover, Variants & Humanized Aim
+     vec m_vLastSeenEnemyPos;
+     int m_iLastSeenEnemyTime;
+     vec m_vHeardPos;
+     int m_iHeardTime;
+     int m_iInvestigateUntil;
+     vec m_vCoverPos;
+     int m_iCoverUntil;
+     int m_iLastNadeThrowTime;
+     int m_iBotVariant;
+     float m_fAimVelYaw;
+     float m_fAimVelPitch;
+     const char *m_szTacticalState;
 
      // Waypoint variabeles
      TLinkedList<waypoint_s *> m_WaypointList[MAX_MAP_GRIDS][MAX_MAP_GRIDS];
-     float m_iWaypointTime;
+     int m_iWaypointTime;
      waypoint_s *m_pCurrentWaypoint;
      waypoint_s *m_pCurrentGoalWaypoint;
      vec m_vGoal;
      waypoint_s *m_pPrevWaypoints[5];
+     waypoint_s *m_FailedWPs[4];
+     int m_FailedWPTime[4];
+     int m_iFailedWPIdx;
      int m_iRandomWaypointTime;
      float m_fPrevWaypointDistance;
      int m_iLookForWaypointTime;
@@ -241,6 +271,11 @@ public:
      bool HuntEnemy(void);
      void DoCombatNav(void);
      void MainAI(void);
+     void OnDamage(playerent *attacker);
+     bool UpdateStuckDetection(void);
+     void BotSteerAroundObstacles(void);
+     void MarkFailedWaypoint(waypoint_s *wp);
+     bool IsFailedWaypoint(waypoint_s *wp);
      bool CheckStuck(void);
      bool CheckJump(void);
      bool CheckCrouch(void);
@@ -253,9 +288,9 @@ public:
                                                                                (CheckPlayers) ?
                                                                                 m_pMyEnt : NULL); };
      bool IsVisible(entity *e, bool CheckPlayers = false);
-     bool IsVisible(vec o, int Dir, float flDist, bool CheckPlayers, float *pEndDist = NULL);
-     bool IsVisible(int Dir, float flDist, bool CheckPlayers)
-                          { return IsVisible(m_pMyEnt->o, Dir, flDist, CheckPlayers); };
+     bool IsVisible(vec o, int Dir, float flDist, bool CheckPlayers, float *pEndDist = NULL, bool CheckClips = false);
+     bool IsVisible(int Dir, float flDist, bool CheckPlayers, bool CheckClips = false)
+                          { return IsVisible(m_pMyEnt->o, Dir, flDist, CheckPlayers, NULL, CheckClips); };
      bool IsInFOV(const vec &o);
      bool IsInFOV(playerent *d) { return IsInFOV(d->o); };
      int GetShootDelay(void);
@@ -301,6 +336,7 @@ public:
 
      bool m_bSendC2SInit;
 
+     CBot(void);
      virtual ~CBot(void);
 
      virtual void Spawn(void);

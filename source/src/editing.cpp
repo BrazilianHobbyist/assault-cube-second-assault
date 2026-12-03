@@ -39,10 +39,12 @@ int keepshowingeditingsettingstill = 0;
 
 VARFP(editingsettingsvisibletime, 750, 7500, 75000, toucheditingsettings(true); ); // begin anew after any changes
 VARFP(showeditingsettings, 0, 0, 3, { if(showeditingsettings){ toucheditingsettings(true); }else{ keepshowingeditingsettingsfrom = keepshowingeditingsettingstill = 0; }}); // 0:almost entirely off, 1: all off after duration, 2: text off after duration, 3: permanent
+VARP(allow_quick_edit, 0, 0, 1); // Guard accidental edittoggle hotkey outside explicit Map Editing / Coop
 
 void toggleedit(bool force)
 {
     if(player1->state==CS_DEAD) return;                   // do not allow dead players to edit to avoid state confusion
+    if(!force && !editmode && !m_coop && !allow_quick_edit) return;
     if(!force && !editmode && !allowedittoggle()) return; // not in most multiplayer modes
     if(player1->state == CS_SPECTATE)
     {

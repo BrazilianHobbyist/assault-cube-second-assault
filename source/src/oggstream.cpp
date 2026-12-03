@@ -36,8 +36,9 @@ ov_callbacks oggcallbacks = { oggcallbackread, oggcallbackseek, oggcallbackclose
 
 // ogg audio streaming
 
-oggstream::oggstream() : valid(false), isopen(false), src(NULL)
+oggstream::oggstream() : valid(false), isopen(false), info(NULL), totalseconds(0.0), src(NULL), format(AL_NONE), volume(1.0f), gain(1.0f), startmillis(0), endmillis(0), startfademillis(0), endfademillis(0), looping(false)
 {
+    bufferids[0] = bufferids[1] = 0;
     reset();
 
     // grab a source and keep it during the whole lifetime
@@ -127,6 +128,12 @@ bool oggstream::open(const char *f)
         }
 
         info = ov_info(&oggfile, -1);
+        if(!info)
+        {
+            ov_clear(&oggfile);
+            isopen = false;
+            continue;
+        }
         format = info->channels == 2 ? AL_FORMAT_STEREO16 : AL_FORMAT_MONO16;
         totalseconds = ov_time_total(&oggfile, -1);
         copystring(name, f);
@@ -191,8 +198,11 @@ bool oggstream::update()
     {
         ALuint buffer;
         alSourceUnqueueBuffers(src->id, 1, &buffer);
-        active = stream(buffer);
-        if(active) alSourceQueueBuffers(src->id, 1, &buffer);
+        if(active)
+        {
+            active = stream(buffer);
+            if(active) alSourceQueueBuffers(src->id, 1, &buffer);
+        }
     }
 
     if(active)
@@ -200,24 +210,35 @@ bool oggstream::update()
         // fade in
         if(startmillis > 0)
         {
-            const float start = (lastmillis-startmillis)/(float)startfademillis;
-            if(start>=0.00f && start<=1.00001f)
+            if(startfademillis > 0)
             {
-                setgain(start);
-                return true;
+                const float start = (lastmillis - startmillis) / (float)startfademillis;
+                if(start >= 1.0f)
+                {
+                    setgain(1.0f);
+                    startmillis = 0;
+                }
+                else if(start >= 0.0f)
+                {
+                    setgain(start);
+                }
+            }
+            else
+            {
+                setgain(1.0f);
+                startmillis = 0;
             }
         }
 
         // fade out
         if(endmillis > 0)
         {
-            if(lastmillis<=endmillis) // set gain
+            if(lastmillis <= endmillis) // set gain
             {
-                const float end = (endmillis-lastmillis)/(float)endfademillis;
-                if(end>=-0.00001f && end<=1.00f)
+                if(endfademillis > 0)
                 {
+                    const float end = clamp((endmillis - lastmillis) / (float)endfademillis, 0.0f, 1.0f);
                     setgain(end);
-                    return true;
                 }
             }
             else  // stop
@@ -277,11 +298,12 @@ bool oggstream::playback(bool looping)
     ASSERT(valid);
     if(playing()) return true;
     this->looping = looping;
-    if(!stream(bufferids[0]) || !stream(bufferids[1])) return false;
+    if(!stream(bufferids[0])) return false;
+    const ALsizei nbufs = stream(bufferids[1]) ? 2 : 1;
     if(!startmillis && !endmillis && !startfademillis && !endfademillis) setgain(1.0f);
 
     updategain();
-    src->queuebuffers(2, bufferids);
+    src->queuebuffers(nbufs, bufferids);
     src->play();
 
     return true;
@@ -290,7 +312,8 @@ bool oggstream::playback(bool looping)
 void oggstream::seek(double offset)
 {
     ASSERT(valid);
-    if(!totalseconds) return;
-    ov_time_seek_page(&oggfile, fmod(totalseconds-5.0f, totalseconds));
+    if(totalseconds <= 0.0 || !isopen) return;
+    const double target = fmod(max(0.0, offset), totalseconds);
+    ov_time_seek_page(&oggfile, target);
 }
 

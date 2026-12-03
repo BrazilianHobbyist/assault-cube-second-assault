@@ -330,8 +330,8 @@ void render_world(float vx, float vy, float vh, float changelod, int yaw, int pi
         lodtop = lod;
         distlod(lodright, lodleft, yaw<=45 ? yaw+45 : yaw-315, widef);
     }
-    render_floor = pitch<0.5f*fovy;
-    render_ceil  = -pitch<0.5f*fovy;
+    render_floor = pitch < 0.5f*fovy + 12.0f;
+    render_ceil  = -pitch < 0.5f*fovy + 12.0f;
 
     render_seg_new(vx, vy, vh, MAX_MIP, 0, 0, ssize>>MAX_MIP, ssize>>MAX_MIP);
     mipstats(stats);

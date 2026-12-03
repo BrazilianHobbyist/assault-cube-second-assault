@@ -1,4 +1,5 @@
 #include "cube.h"
+#include "world_shader.h"
 
 VARP(animationinterpolationtime, 0, 150, 1000);
 
@@ -617,12 +618,17 @@ void renderbatchedmodel(model *m, batchedmodel &b)
     }
 
     int x = (int)b.o.x, y = (int)b.o.y;
+    float base_r = 1.0f, base_g = 1.0f, base_b = 1.0f;
     if(!OUTBORD(x, y))
     {
         sqr *s = S(x, y);
         glColor3ub(s->r, s->g, s->b);
+        base_r = s->r / 255.0f;
+        base_g = s->g / 255.0f;
+        base_b = s->b / 255.0f;
     }
     else glColor3f(1, 1, 1);
+    vertmodel::setbasecolor(base_r, base_g, base_b, 1.0f);
 
     m->setskin(b.tex);
 
@@ -639,9 +645,14 @@ void renderbatchedmodel(model *m, batchedmodel &b)
         GLfloat color[4];
         glGetFloatv(GL_CURRENT_COLOR, color);
         glColor4f(color[0], color[1], color[2], m->translucency);
+        vertmodel::setbasecolor(color[0], color[1], color[2], m->translucency);
     }
 
+    const bool ws_mdl = (!reflecting && !refracting && !minimap && !stenciling)
+        ? world_shader_begin_model(world_shader_in_character_pass(), (b.anim & ANIM_TRANSLUCENT) != 0)
+        : false;
     m->render(b.anim, b.varseed, b.speed, b.basetime, b.o, b.roll, b.yaw, b.pitch, b.d, a, b.scale);
+    if(ws_mdl) world_shader_end();
 
     if(b.anim&ANIM_TRANSLUCENT)
     {
@@ -824,6 +835,7 @@ void rendermodel(const char *mdl, int anim, int tex, float rad, const vec &o, fl
     m->startrender();
 
     int x = (int)o.x, y = (int)o.y;
+    float base_r = 1.0f, base_g = 1.0f, base_b = 1.0f;
     if(!OUTBORD(x, y))
     {
         sqr *s = S(x, y);
@@ -846,16 +858,40 @@ void rendermodel(const char *mdl, int anim, int tex, float rad, const vec &o, fl
                 m->rendershadow(anim, varseed, speed, basetime, dynshadowquad ? center : o, yaw, a);
             }
         }
-        glColor3ub(s->r, s->g, s->b);
+        if(d == NULL)
+        {
+            // First-person viewmodel lighting floor (prevents pitch-black guns indoors) + warm muzzle-flash illumination
+            int lr = max((int)s->r, 92);
+            int lg = max((int)s->g, 92);
+            int lb = max((int)s->b, 96);
+            if(anim & ANIM_PARTICLE)
+            {
+                lr = min(255, lr + 105);
+                lg = min(255, lg + 78);
+                lb = min(255, lb + 35);
+            }
+            glColor3ub((uchar)lr, (uchar)lg, (uchar)lb);
+            base_r = lr / 255.0f;
+            base_g = lg / 255.0f;
+            base_b = lb / 255.0f;
+        }
+        else
+        {
+            glColor3ub(s->r, s->g, s->b);
+            base_r = s->r / 255.0f;
+            base_g = s->g / 255.0f;
+            base_b = s->b / 255.0f;
+        }
     }
     else glColor3f(1, 1, 1);
+    vertmodel::setbasecolor(base_r, base_g, base_b, 1.0f);
 
     m->setskin(tex);
 
     if(anim&ANIM_TRANSLUCENT)
     {
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-        m->render(anim|ANIM_NOSKIN, varseed, speed, basetime, o, 0, yaw, pitch, d, a, scale);
+        m->render(anim|ANIM_NOSKIN, varseed, speed, basetime, o, roll, yaw, pitch, d, a, scale);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
         glDepthFunc(GL_LEQUAL);
@@ -865,6 +901,7 @@ void rendermodel(const char *mdl, int anim, int tex, float rad, const vec &o, fl
         GLfloat color[4];
         glGetFloatv(GL_CURRENT_COLOR, color);
         glColor4f(color[0], color[1], color[2], m->translucency);
+        vertmodel::setbasecolor(color[0], color[1], color[2], m->translucency);
     }
 
     m->render(anim, varseed, speed, basetime, o, roll, yaw, pitch, d, a, scale);
@@ -950,6 +987,124 @@ bool preload_mapmodels(bool trydl)
     return !missing;
 }
 
+struct clientanimtrack
+{
+    playerent *owner;
+    int clientnum;
+    int lifesequence;
+    int last_update_millis;
+    bool was_airborne;
+    int air_start_millis;
+    int max_air_time;
+    int land_millis;
+    int land_duration;
+    float strafe_roll;
+
+    clientanimtrack() : owner(NULL) { reset(-1, 0); }
+
+    void reset(int cn, int lseq)
+    {
+        clientnum = cn;
+        lifesequence = lseq;
+        last_update_millis = -10000;
+        was_airborne = false;
+        air_start_millis = 0;
+        max_air_time = 0;
+        land_millis = -10000;
+        land_duration = 0;
+        strafe_roll = 0.0f;
+    }
+};
+
+static vector<clientanimtrack> clientanimtracks;
+
+static clientanimtrack &update_client_anim_track(playerent *d)
+{
+    clientanimtrack *found = NULL;
+    loopv(clientanimtracks)
+    {
+        if(clientanimtracks[i].owner == d)
+        {
+            found = &clientanimtracks[i];
+            break;
+        }
+    }
+    if(!found)
+    {
+        // Reclaim stale slots if a client disconnected
+        loopv(clientanimtracks)
+        {
+            if(lastmillis - clientanimtracks[i].last_update_millis > 10000)
+            {
+                found = &clientanimtracks[i];
+                found->owner = d;
+                found->reset(d->clientnum, d->lifesequence);
+                break;
+            }
+        }
+        if(!found)
+        {
+            found = &clientanimtracks.add();
+            found->owner = d;
+            found->reset(d->clientnum, d->lifesequence);
+        }
+    }
+
+    clientanimtrack &track = *found;
+    if(track.last_update_millis == lastmillis) return track;
+
+    const bool reset_needed = (track.last_update_millis < 0) ||
+                              (lastmillis < track.last_update_millis) ||
+                              (lastmillis - track.last_update_millis > 1000) ||
+                              (track.clientnum != d->clientnum) ||
+                              (track.lifesequence != d->lifesequence);
+    if(reset_needed) track.reset(d->clientnum, d->lifesequence);
+
+    const int dt_ms = track.last_update_millis > 0 ? clamp(lastmillis - track.last_update_millis, 0, 100) : 16;
+    if(d->state != CS_ALIVE)
+    {
+        track.was_airborne = false;
+        track.max_air_time = 0;
+        track.land_millis = -10000;
+        track.strafe_roll = 0.0f;
+        track.last_update_millis = lastmillis;
+        return track;
+    }
+
+    const bool airborne = !d->onfloor && !d->inwater && !d->onladder && d->timeinair > 50;
+    if(airborne)
+    {
+        if(!track.was_airborne)
+        {
+            track.air_start_millis = (d->lastjump > 0 && lastmillis - d->lastjump < 300)
+                ? d->lastjump
+                : max(0, lastmillis - d->timeinair);
+        }
+        track.was_airborne = true;
+        track.max_air_time = max(track.max_air_time, d->timeinair);
+    }
+    else
+    {
+        if(track.was_airborne && d->onfloor && !d->inwater && !d->onladder && !d->crouching && track.max_air_time > 120)
+        {
+            track.land_millis = lastmillis;
+            track.land_duration = clamp(150 + track.max_air_time / 5, 180, 270);
+        }
+        track.was_airborne = false;
+        track.max_air_time = 0;
+    }
+
+    const float target_roll = (d->onfloor && !d->crouching && (d->move || d->strafe))
+        ? clamp(float(d->strafe) * -2.6f, -3.0f, 3.0f)
+        : 0.0f;
+    const float alpha = 1.0f - expf(-float(dt_ms) * 0.014f);
+    track.strafe_roll += (target_roll - track.strafe_roll) * alpha;
+    if(fabsf(track.strafe_roll) < 0.02f && target_roll == 0.0f) track.strafe_roll = 0.0f;
+
+    track.last_update_millis = lastmillis;
+    return track;
+}
+
 void renderclient(playerent *d, const char *mdlname, const char *vwepname, int tex)
 {
     int anim = ANIM_IDLE|ANIM_LOOP;
@@ -957,6 +1112,16 @@ void renderclient(playerent *d, const char *mdlname, const char *vwepname, int t
     vec o(d->o);
     o.z -= d->eyeheight;
     int basetime = -((int)(size_t)d&0xFFF);
+    clientanimtrack &track = update_client_anim_track(d);
+    grenades *nade = (d->weapons[GUN_GRENADE] && d->weapons[GUN_GRENADE]->type == GUN_GRENADE)
+        ? (grenades *)d->weapons[GUN_GRENADE]
+        : NULL;
+    const bool nade_throwing = nade && nade->state == GST_THROWING && d->lastattackweapon == nade &&
+                               lastmillis - d->lastaction < 340 && d->lastpain < d->lastaction;
+    const bool nade_cooking = !nade_throwing && nade && nade->state == GST_INHAND &&
+                              d->weaponsel && d->weaponsel->type == GUN_GRENADE &&
+                              d->lastpain < d->lastaction && lastmillis - d->lastaction < 5000;
+
     if(d->state==CS_DEAD)
     {
         if(d==player1 && d->allowmove()) return;
@@ -977,13 +1142,34 @@ void renderclient(playerent *d, const char *mdlname, const char *vwepname, int t
     else if(d->state==CS_EDITING)                   { anim = ANIM_JUMP|ANIM_END; }
     else if(d->state==CS_LAGGED)                    { anim = ANIM_SALUTE|ANIM_LOOP|ANIM_TRANSLUCENT; }
     else if(lastmillis-d->lastpain<300)             { anim = d->crouching ? ANIM_CROUCH_PAIN : ANIM_PAIN; speed = 300.0f/4; basetime = d->lastpain; }
-    else if(d->weaponsel == d->lastattackweapon && lastmillis-d->lastaction < 300 && d->lastpain < d->lastaction && !d->weaponsel->reloading && !d->weaponchanging
-        && (d->weaponsel->type != GUN_GRENADE || (d == player1 ? ((grenades *)player1->weapons[GUN_GRENADE])->throwmillis : ((grenades *)d->weapons[GUN_GRENADE])->cookingmillis > 0)))
-                                                    { anim = d->crouching ? ANIM_CROUCH_ATTACK : ANIM_ATTACK; speed = 300.0f/8; basetime = d->lastaction; }
-    else if(!d->onfloor && d->timeinair>50)         { anim = (d->crouching ? ANIM_CROUCH_WALK : ANIM_JUMP)|ANIM_END; }
+    else if(nade_throwing)                          { anim = d->crouching ? ANIM_CROUCH_ATTACK : ANIM_WAVE; speed = d->crouching ? 340.0f/9.0f : 340.0f/11.0f; basetime = d->lastaction; }
+    else if(nade_cooking && !d->crouching && ((!d->move && !d->strafe && d->onfloor) || lastmillis - d->lastaction < 280))
+                                                    { anim = ANIM_POINT; speed = 75.0f; basetime = d->lastaction; }
+    else if(d->weaponsel && d->weaponsel->type != GUN_GRENADE && d->weaponsel == d->lastattackweapon && lastmillis-d->lastaction < 300 && d->lastpain < d->lastaction && !d->weaponsel->reloading && !d->weaponchanging)
+                                                    { anim = d->crouching ? ANIM_CROUCH_ATTACK : ANIM_ATTACK; speed = d->crouching ? 300.0f/9.0f : 300.0f/8.0f; basetime = d->lastaction; }
+    else if(!d->onfloor && !d->inwater && !d->onladder && d->timeinair>50)
+                                                    {
+                                                        if(d->crouching) { anim = ANIM_CROUCH_IDLE|ANIM_LOOP; }
+                                                        else { anim = ANIM_JUMP; speed = 95.0f; basetime = track.air_start_millis; }
+                                                    }
+    else if(d->onfloor && !d->crouching && track.land_millis > 0 && lastmillis - track.land_millis < ((d->move || d->strafe) ? (track.land_duration * 2) / 3 : track.land_duration))
+                                                    { anim = ANIM_LAND; speed = track.land_duration / 3.0f; basetime = track.land_millis; }
     else if(!d->move && !d->strafe)                 { anim = (d->crouching ? ANIM_CROUCH_IDLE : ANIM_IDLE)|ANIM_LOOP; }
-    else                                            { anim = (d->crouching ? ANIM_CROUCH_WALK : ANIM_RUN)|ANIM_LOOP; speed = 1860/d->maxspeed; }
-    if(d->move < 0)                                 { anim |= ANIM_REVERSE; }
+    else
+    {
+        if(d->crouching)
+        {
+            anim = ANIM_CROUCH_WALK|ANIM_LOOP;
+            speed = 2600.0f / max(d->maxspeed, 1.0f);
+        }
+        else
+        {
+            anim = ANIM_RUN|ANIM_LOOP;
+            const float cadence_scale = (!d->move && d->strafe) ? 1.12f : 1.0f;
+            speed = (1860.0f * cadence_scale) / max(d->maxspeed, 1.0f);
+        }
+        if(d->move < 0) anim |= ANIM_REVERSE;
+    }
     modelattach a[3];
     int numattach = 0;
     if(vwepname)
@@ -1010,7 +1196,17 @@ void renderclient(playerent *d, const char *mdlname, const char *vwepname, int t
         anim |= ANIM_TRANSLUCENT; // see through followed player
         if(stenciling) return;
     }
-    rendermodel(mdlname, anim|ANIM_DYNALLOC, tex, 1.5f, o, 0, d->yaw+90, d->pitch/4, speed, basetime, d, a);
+    float model_roll = (d->state == CS_ALIVE) ? track.strafe_roll : 0.0f;
+    float corpse_yaw_off = 0.0f;
+    if(d->state == CS_DEAD && d != player1)
+    {
+        float fall_t = clamp(float(lastmillis - d->lastpain) / 340.0f, 0.0f, 1.0f);
+        float ease = fall_t * fall_t * (3.0f - 2.0f * fall_t);
+        model_roll = clamp(d->effroll, -28.0f, 28.0f) * ease;
+        corpse_yaw_off = clamp(d->effroll * 0.65f, -18.0f, 18.0f) * ease;
+    }
+    float aim_pitch = (d->state == CS_DEAD) ? d->pitch / 4.0f : (d->crouching ? clamp(d->pitch * 0.20f, -15.0f, 15.0f) : clamp(d->pitch * 0.25f, -22.0f, 22.0f));
+    rendermodel(mdlname, anim|ANIM_DYNALLOC, tex, 1.5f, o, model_roll, d->yaw+90+corpse_yaw_off, aim_pitch, speed, basetime, d, a);
     if(!stenciling && !reflecting && !refracting)
     {
         if(isteam(player1->team, d->team)) renderaboveheadicon(d);
@@ -1081,7 +1277,9 @@ void renderclientp(playerent *d)
         }
     }
     string vwep;
-    if(d->weaponsel && !(d->weaponsel->type == GUN_GRENADE && !d->mag[GUN_GRENADE])) formatstring(vwep)("weapons/%s/world", d->weaponsel->info.modelname);
+    const bool has_nade_inhand = d->weaponsel && d->weaponsel->type == GUN_GRENADE && d->weapons[GUN_GRENADE] &&
+                                 ((grenades *)d->weapons[GUN_GRENADE])->state == GST_INHAND;
+    if(d->weaponsel && !(d->weaponsel->type == GUN_GRENADE && !d->mag[GUN_GRENADE] && !has_nade_inhand)) formatstring(vwep)("weapons/%s/world", d->weaponsel->info.modelname);
     else vwep[0] = 0;
     renderclient(d, "playermodels", vwep[0] ? vwep : NULL, -(int)textureload(skin)->id);
 }

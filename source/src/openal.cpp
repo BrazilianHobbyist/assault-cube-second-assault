@@ -2,6 +2,64 @@
 
 #include "cube.h"
 
+extern int modernaudio;
+
+namespace
+{
+    inline short clamp_pcm16(float x)
+    {
+        if(x > 32767.0f) return 32767;
+        if(x < -32767.0f) return -32767;
+        return short(x);
+    }
+
+    // Subtle non-destructive mastering on weapon gunshot PCM buffers:
+    // low-end chest warmth + crisp transient bite + soft limiting
+    void master_weapon_pcm(short *samples, int total_samples, int channels, int sample_rate)
+    {
+        if(!samples || total_samples <= 0 || channels < 1 || channels > 2 || sample_rate <= 0) return;
+
+        const float dt = 1.0f / float(sample_rate);
+        const float rc_low = 1.0f / (2.0f * 3.14159265f * 115.0f);
+        const float a_low = dt / (rc_low + dt);
+        const float rc_hi = 1.0f / (2.0f * 3.14159265f * 2600.0f);
+        const float a_hi = dt / (rc_hi + dt);
+
+        float lp_state[2] = {0.0f, 0.0f};
+        float hp_lp_state[2] = {0.0f, 0.0f};
+
+        const int frames = total_samples / channels;
+        for(int i = 0; i < frames; i++)
+        {
+            for(int ch = 0; ch < channels; ch++)
+            {
+                const int idx = i * channels + ch;
+                const float x = float(samples[idx]) / 32768.0f;
+                lp_state[ch] += a_low * (x - lp_state[ch]);
+                hp_lp_state[ch] += a_hi * (x - hp_lp_state[ch]);
+                const float high = x - hp_lp_state[ch];
+
+                // Punchier body (+32% sub/mid weight) + crisp mechanical crack (+22% HF) + soft saturation
+                float y = x + lp_state[ch] * 0.34f + high * 0.22f;
+                y = tanhf(y * 1.18f) * 0.94f;
+                samples[idx] = clamp_pcm16(y * 32767.0f);
+            }
+        }
+    }
+
+    bool is_gunshot_sample_name(const char *name)
+    {
+        if(!name) return false;
+        return !strcmp(name, "weapon/auto") ||
+               !strcmp(name, "weapon/carbine") ||
+               !strcmp(name, "weapon/shotgun") ||
+               !strcmp(name, "weapon/sub") ||
+               !strcmp(name, "weapon/sniper") ||
+               !strcmp(name, "weapon/usp") ||
+               !strcmp(name, "weapon/grenade_exp");
+    }
+}
+
 #define DEBUGCOND (audiodebug==1)
 
 int al_referencedistance = 400; // The distance from the source emitting the sound to the listener
@@ -54,6 +112,7 @@ void source::reset()
 
     looping(false);
     sourcerelative(false);
+    audiomgr_clear_efx_source(id);
 
     // fit into distance model
     alSourcef(id, AL_REFERENCE_DISTANCE, al_referencedistance/100.0f);
@@ -152,7 +211,7 @@ bool source::position(const vec &pos)
 bool source::position(float x, float y, float z)
 {
     alclearerr();
-    alSource3f(id, AL_POSITION, x, y, z);
+    alSource3f(id, AL_POSITION, x, -y, z);
     if(x < 0 || y < 0 || z < -128 || x > ssize || y > ssize || z > 128) clientlogf("warning: sound position out of range (%f,%f,%f)", x, y, z);
     return !ALERRF("id %u, %d, x: %f, y: %f, z: %f", id, alIsSource(id) == AL_TRUE ? 1 : 0,  x, y, z);
 //    return !ALERRF("x: %f, y: %f, z: %f", x, y, z);   // when sound bug has been absent for a while, switch to this version
@@ -161,7 +220,7 @@ bool source::position(float x, float y, float z)
 bool source::velocity(float x, float y, float z)
 {
     alclearerr();
-    alSource3f(id, AL_VELOCITY, x, y, z);
+    alSource3f(id, AL_VELOCITY, x, -y, z);
     return !ALERRF("dx: %f, dy: %f, dz: %f", x, y, z);
 }
 
@@ -171,7 +230,7 @@ vec source::position()
     ALfloat v[3];
     alGetSourcefv(id, AL_POSITION, v);
     if(ALERR) return vec(0,0,0);
-    else return vec(v[0], v[1], v[2]);
+    else return vec(v[0], -v[1], v[2]);
 }
 
 bool source::sourcerelative(bool enable)
@@ -279,6 +338,11 @@ bool sbuffer::load(bool trydl)
                 if(!ov_open_callbacks(f, &oggfile, NULL, 0, oggcallbacks))
                 {
                     vorbis_info *info = ov_info(&oggfile, -1);
+                    if(!info)
+                    {
+                        ov_clear(&oggfile);
+                        continue;
+                    }
 
                     const size_t BUFSIZE = 32*1024;
                     vector<char> buf;
@@ -292,8 +356,18 @@ bool sbuffer::load(bool trydl)
                         loopi(bytes) buf.add(buffer[i]);
                     } while(bytes > 0);
 
+                    if(modernaudio && is_gunshot_sample_name(name))
+                    {
+                        master_weapon_pcm((short *)buf.getbuf(), buf.length() / 2, info->channels, info->rate);
+                    }
+
                     alBufferData(id, info->channels == 2 ? AL_FORMAT_STEREO16 : AL_FORMAT_MONO16, buf.getbuf(), buf.length(), info->rate);
                     ov_clear(&oggfile);
+                    if(ALERR)
+                    {
+                        unload();
+                        return false;
+                    }
                 }
                 else
                 {
@@ -310,6 +384,7 @@ bool sbuffer::load(bool trydl)
                 if(!SDL_LoadWAV_RW(f->rwops(), 1, &wavspec, &wavbuf, &wavlen))
                 {
                     SDL_ClearError();
+                    delete f;
                     continue;
                 }
 
@@ -329,6 +404,11 @@ bool sbuffer::load(bool trydl)
                         delete f;
                         unload();
                         return false;
+                }
+
+                if(modernaudio && is_gunshot_sample_name(name) && wavspec.format == AUDIO_S16)
+                {
+                    master_weapon_pcm((short *)wavbuf, int(wavlen / 2), wavspec.channels, wavspec.freq);
                 }
 
                 alBufferData(id, format, wavbuf, wavlen, wavspec.freq);

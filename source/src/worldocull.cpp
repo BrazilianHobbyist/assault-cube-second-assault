@@ -31,7 +31,7 @@ void computeraytable(float vx, float vy, float fov)
     odist = fog * 1.5f;
 
     float apitch = (float)fabs(camera1->pitch);
-    float af = fov/2+max(apitch/1.5f,4.2f);
+    float af = fov/2 + max(apitch/1.5f, 12.0f); // extra margin prevents edge pop-out during camera roll/kick/flinch
     float byaw = (camera1->yaw-90+af)/360*PI2;
     float syaw = (camera1->yaw-90-af)/360*PI2;
     const bool vinside = !OUTBORD(vx, vy) && !SOLID(S(int(vx), int(vy)));
@@ -41,7 +41,7 @@ void computeraytable(float vx, float vy, float fov)
         int i = ((j << 2) & (NUMRAYS4 - 1)) | (j >> NUMRAYBITS), k = i / 4;  // interleaved ray calculation
         bool firstquarter = j < NUMRAYS;
         float angle = i*PI2/NUMRAYS4;
-        if((apitch>45 // must be bigger if fov>120
+        if((apitch>40 || af>=85.0f // full 360 raytable when looking steeply or wide FOV
         || (angle<byaw && angle>syaw)
         || (angle<byaw-PI2 && angle>syaw-PI2)
         || (angle<byaw+PI2 && angle>syaw+PI2)) && vinside)        // try to avoid tracing ray if outside of frustrum

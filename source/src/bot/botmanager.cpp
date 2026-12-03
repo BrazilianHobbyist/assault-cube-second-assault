@@ -681,13 +681,13 @@ void CBotManager::InitSkillData()
 
     // Medium skill
     m_BotSkills[2].flMinReactionDelay = 0.075f;
-    m_BotSkills[2].flMaxReactionDelay = 0.010f;
+    m_BotSkills[2].flMaxReactionDelay = 0.100f;
     m_BotSkills[2].flMinAimXOffset = 25.0f;
     m_BotSkills[2].flMaxAimXOffset = 30.0f;
     m_BotSkills[2].flMinAimYOffset = 20.0f;
     m_BotSkills[2].flMaxAimYOffset = 25.0f;
     m_BotSkills[2].flMinAimXSpeed = 190.0f;
-    m_BotSkills[2].flMaxAimXSpeed = 125.0f;
+    m_BotSkills[2].flMaxAimXSpeed = 225.0f;
     m_BotSkills[2].flMinAimYSpeed = 210.0f;
     m_BotSkills[2].flMaxAimYSpeed = 240.0f;
     m_BotSkills[2].flMinAttackDelay = 0.75f;
@@ -1114,6 +1114,22 @@ void botskillall(char *skill)
 }
 
 COMMAND(botskillall, "s");
+
+void botnavstats()
+{
+    loopv(bots)
+    {
+        botent *b = bots[i];
+        if (!b || !b->pBot) continue;
+        CBot *ai = b->pBot;
+        conoutf("BOTNAV[%d] %s alive=%d state=%d moved=%.1f stuck=%d unsticks=%d speed=%.1f",
+                i, b->name, b->state == CS_ALIVE ? 1 : 0, int(ai->m_eCurrentBotState),
+                ai->m_fTotalDistMoved, ai->m_iStuckLevel, ai->m_iTotalUnsticks,
+                b->vel.magnitudexy());
+    }
+}
+
+COMMAND(botnavstats, "");
 
 #ifndef RELEASE_BUILD
 

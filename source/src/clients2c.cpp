@@ -721,8 +721,11 @@ void parsemessages(int cn, playerent *d, ucharbuf &p, bool demo = false)
                     health = getint(p);
                 playerent *target = getclient(tcn), *actor = getclient(acn);
                 if(!target || !actor || !valid_weapon(gun)) break;
+                const int prev_armour = target->armour;
                 target->armour = armour;
                 target->health = health;
+                if(prev_armour > 0 && armour <= 0 && (target == player1 || actor == player1))
+                    audiomgr_play_modern_armor_break();
                 dodamage(damage, target, actor, -1, type==SV_GIBDAMAGE, false);
                 actor->pstatdamage[gun]+=damage; //NEW
                 break;
